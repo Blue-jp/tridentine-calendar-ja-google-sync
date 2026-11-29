@@ -129,6 +129,7 @@ from tridentine_calendar_google_sync.google_test_write_client import (
     TestWriteClientError,
     build_test_calendar_write_client,
 )
+from tridentine_calendar_google_sync.models import AcceptedSourceProfile, SourceCalendarInspection
 from tridentine_calendar_google_sync.operation_journal import (
     OperationJournalError,
     load_operation_journal,
@@ -228,6 +229,9 @@ from tridentine_calendar_google_sync.test_calendar_prewrite_io import (
     validate_test_calendar_prewrite_output_paths,
     write_test_calendar_prewrite_outputs,
 )
+from tridentine_calendar_google_sync.test_calendar_prewrite_models import (
+    TestCalendarPrewriteSnapshot,
+)
 from tridentine_calendar_google_sync.test_single_update_plan import (
     TestSingleUpdatePlanError,
     build_test_single_update_plan,
@@ -248,6 +252,7 @@ from tridentine_calendar_google_sync.test_single_update_plan_report import (
 from tridentine_calendar_google_sync.test_single_update_run_spec import (
     TestSingleUpdateRunSpecError,
     build_test_single_update_run_spec,
+    verify_test_single_update_execution,
 )
 from tridentine_calendar_google_sync.test_single_update_run_spec_io import (
     TestSingleUpdateRunSpecIOError,
@@ -1276,6 +1281,8 @@ def build_parser() -> argparse.ArgumentParser:
             "A normal UPDATE also requires --trusted-baseline. "
             "For a Bootstrap ADD, supply the original --profile and --source with the dedicated "
             "--prewrite-snapshot, Bootstrap --plan and --target-config. "
+            "For a Single UPDATE, supply the updated --profile and --source, the dedicated "
+            "--prewrite-snapshot and --plan, --trusted-baseline and --target-config. "
             "Missing or inconsistent evidence stops the run before credentials are loaded. "
             f"{_TEST_WRITE_SAFETY_HELP}"
         ),
@@ -1297,13 +1304,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="approved normal Sync Plan, Bootstrap Add Plan or Single Update Plan",
     )
     run_test_write.add_argument(
-        "--profile", help="original profile ID for normal ADD, normal UPDATE or Bootstrap ADD"
+        "--profile", help="build-time source profile ID (updated profile for Single UPDATE)"
     )
     run_test_write.add_argument(
         "--profiles-dir", help="optional local directory of source profiles"
     )
     run_test_write.add_argument(
-        "--source", help="original local ICS for normal ADD, normal UPDATE or Bootstrap ADD"
+        "--source", help="build-time local ICS (updated Source for Single UPDATE)"
     )
     run_test_write.add_argument(
         "--google-snapshot",
@@ -1311,7 +1318,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_test_write.add_argument(
         "--prewrite-snapshot",
-        help="saved dedicated Test prewrite snapshot required for Bootstrap ADD",
+        help="saved dedicated Test prewrite snapshot required for Bootstrap ADD or Single UPDATE",
     )
     run_test_write.add_argument(
         "--target-config",
@@ -1873,6 +1880,23 @@ def _test_write_output_paths(args: argparse.Namespace) -> tuple[Path, Path]:
     return journal_path, report_path
 
 
+def _load_dedicated_write_sources(
+    args: argparse.Namespace,
+) -> tuple[
+    AcceptedSourceProfile | None,
+    SourceCalendarInspection | None,
+    TestCalendarPrewriteSnapshot | None,
+]:
+    if not (args.profile and args.source and args.prewrite_snapshot):
+        return None, None, None
+    profile = load_profile(args.profile, args.profiles_dir)
+    return (
+        profile,
+        inspect_source(args.source, profile),
+        load_test_calendar_prewrite_snapshot(args.prewrite_snapshot),
+    )
+
+
 def _run_test_calendar_write_command(args: argparse.Namespace) -> int:
     _require_online(args)
     journal_path, report_path = _test_write_output_paths(args)
@@ -1883,6 +1907,8 @@ def _run_test_calendar_write_command(args: argparse.Namespace) -> int:
     bootstrap_source = None
     prewrite_snapshot = None
     single_update_plan: TestSingleUpdatePlan | None = None
+    single_update_profile = None
+    single_update_source = None
     single_update_baseline: TrustedBaseline | None = None
     normal_plan = None
     normal_profile = None
@@ -1900,10 +1926,7 @@ def _run_test_calendar_write_command(args: argparse.Namespace) -> int:
                 "test_bootstrap_snapshot_required",
                 "Bootstrap ADD requires a dedicated prewrite snapshot",
             )
-        if args.profile and args.source and args.prewrite_snapshot:
-            bootstrap_profile = load_profile(args.profile, args.profiles_dir)
-            bootstrap_source = inspect_source(args.source, bootstrap_profile)
-            prewrite_snapshot = load_test_calendar_prewrite_snapshot(args.prewrite_snapshot)
+        bootstrap_profile, bootstrap_source, prewrite_snapshot = _load_dedicated_write_sources(args)
         verify_test_bootstrap_add_execution(
             run_spec,
             bootstrap_plan,
@@ -1924,7 +1947,24 @@ def _run_test_calendar_write_command(args: argparse.Namespace) -> int:
         single_update_plan = load_test_single_update_plan(args.plan)
         baseline = load_baseline(args.trusted_baseline)
         single_update_baseline = baseline
-        snapshot_hash = run_spec.current_snapshot_hash
+        if args.google_snapshot:
+            raise TestSingleUpdateRunSpecError(
+                "test_single_update_snapshot_required",
+                "Single UPDATE requires a dedicated prewrite snapshot",
+            )
+        single_update_profile, single_update_source, prewrite_snapshot = (
+            _load_dedicated_write_sources(args)
+        )
+        verify_test_single_update_execution(
+            run_spec,
+            single_update_plan,
+            baseline,
+            target,
+            single_update_profile=single_update_profile,
+            single_update_source=single_update_source,
+            prewrite_snapshot=prewrite_snapshot,
+        )
+        snapshot_hash = single_update_plan.snapshot_hash
         plan_hash = single_update_plan.plan_content_hash
     else:
         normal_plan = load_sync_plan_report(args.plan)
@@ -1997,6 +2037,8 @@ def _run_test_calendar_write_command(args: argparse.Namespace) -> int:
         bootstrap_source=bootstrap_source,
         prewrite_snapshot=prewrite_snapshot,
         single_update_plan=single_update_plan,
+        single_update_profile=single_update_profile,
+        single_update_source=single_update_source,
         trusted_baseline=baseline,
     )
     rendered = (

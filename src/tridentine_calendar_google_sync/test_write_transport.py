@@ -49,6 +49,10 @@ from tridentine_calendar_google_sync.test_single_update_plan_models import (
     SINGLE_UPDATE_CHANGED_FIELDS,
     TestSingleUpdatePlan,
 )
+from tridentine_calendar_google_sync.test_single_update_run_spec import (
+    TestSingleUpdateRunSpecError,
+    verify_test_single_update_execution,
+)
 from tridentine_calendar_google_sync.test_single_update_run_spec_models import (
     TestSingleUpdateRunSpec,
 )
@@ -878,6 +882,8 @@ def run_test_calendar_write(
     bootstrap_source: SourceCalendarInspection | None = None,
     prewrite_snapshot: TestCalendarPrewriteSnapshot | None = None,
     single_update_plan: TestSingleUpdatePlan | None = None,
+    single_update_profile: AcceptedSourceProfile | None = None,
+    single_update_source: SourceCalendarInspection | None = None,
     trusted_baseline: TrustedBaseline | None = None,
     read_policy: RetryPolicy | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -937,6 +943,21 @@ def run_test_calendar_write(
             target,
             bootstrap_profile=bootstrap_profile,
             bootstrap_source=bootstrap_source,
+            prewrite_snapshot=prewrite_snapshot,
+        )
+    elif isinstance(run_spec, TestSingleUpdateRunSpec):
+        if normal_snapshot is not None:
+            raise TestSingleUpdateRunSpecError(
+                "test_single_update_snapshot_required",
+                "Single UPDATE requires a dedicated prewrite snapshot",
+            )
+        verify_test_single_update_execution(
+            run_spec,
+            single_update_plan,
+            trusted_baseline,
+            target,
+            single_update_profile=single_update_profile,
+            single_update_source=single_update_source,
             prewrite_snapshot=prewrite_snapshot,
         )
     approve_any_test_write_run_spec(

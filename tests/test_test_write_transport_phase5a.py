@@ -744,7 +744,13 @@ def _budget_inputs(tmp_path: Path, *, update: bool):
         current_plan_hash=bundle.plan.plan_content_hash,
     )
     challenge = any_test_write_approval_challenge(spec, **bindings)
-    if not update:
+    if update:
+        bindings.update(
+            single_update_profile=bundle.updated_profile,
+            single_update_source=bundle.updated_source,
+            prewrite_snapshot=bundle.prewrite_snapshot,
+        )
+    else:
         bindings.update(
             bootstrap_profile=bundle.profile,
             bootstrap_source=bundle.source,

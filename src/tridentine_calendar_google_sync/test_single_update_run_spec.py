@@ -21,6 +21,10 @@ from tridentine_calendar_google_sync.provenance import tool_version
 from tridentine_calendar_google_sync.test_calendar_prewrite import (
     verify_test_calendar_prewrite_snapshot,
 )
+from tridentine_calendar_google_sync.test_calendar_prewrite_io import (
+    parse_test_calendar_prewrite_snapshot_bytes,
+    render_test_calendar_prewrite_snapshot,
+)
 from tridentine_calendar_google_sync.test_calendar_prewrite_models import (
     TestCalendarPrewriteSnapshot,
 )
@@ -498,6 +502,51 @@ def build_test_single_update_run_spec(
     return run_spec
 
 
+def verify_test_single_update_execution(
+    run_spec: TestSingleUpdateRunSpec,
+    plan: TestSingleUpdatePlan | None,
+    baseline: TrustedBaseline | None,
+    target: TestWriteTargetConfig,
+    *,
+    single_update_profile: AcceptedSourceProfile | None,
+    single_update_source: SourceCalendarInspection | None,
+    prewrite_snapshot: TestCalendarPrewriteSnapshot | None,
+) -> None:
+    """Rebuild the description-only patch from its independently approved build inputs."""
+
+    if (
+        plan is None
+        or baseline is None
+        or single_update_profile is None
+        or single_update_source is None
+        or prewrite_snapshot is None
+    ):
+        raise TestSingleUpdateRunSpecError(
+            "test_single_update_inputs_required",
+            "Single UPDATE requires its Plan, trusted baseline, updated profile, "
+            "updated Source and saved prewrite snapshot",
+        )
+    if not isinstance(prewrite_snapshot, TestCalendarPrewriteSnapshot):
+        raise TestSingleUpdateRunSpecError(
+            "test_single_update_snapshot_required",
+            "Single UPDATE requires a dedicated prewrite snapshot",
+        )
+    verify_test_single_update_run_spec_bindings(run_spec, plan, baseline)
+    # Re-read the nested snapshot as the file reader does, including for direct Python inputs.
+    checked_snapshot = parse_test_calendar_prewrite_snapshot_bytes(
+        render_test_calendar_prewrite_snapshot(prewrite_snapshot).encode("utf-8")
+    )
+    expected = build_test_single_update_run_spec(
+        single_update_profile, single_update_source, checked_snapshot, plan, baseline, target
+    )
+    # The operation models include the private ID, ETag and both complete managed states.
+    if run_spec.operation != expected.operation:
+        raise TestSingleUpdateRunSpecError(
+            "test_single_update_evidence_mismatch",
+            "Single UPDATE operation differs from the approved source artifacts",
+        )
+
+
 __all__ = [
     "TestSingleUpdateRunSpecError",
     "build_test_single_update_run_spec",
@@ -505,6 +554,7 @@ __all__ = [
     "calculate_test_single_update_run_spec_hash",
     "private_test_single_update_operation_data",
     "private_test_single_update_run_spec_data",
+    "verify_test_single_update_execution",
     "verify_test_single_update_run_spec",
     "verify_test_single_update_run_spec_bindings",
 ]
