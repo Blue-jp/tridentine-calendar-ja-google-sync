@@ -37,6 +37,14 @@ from tridentine_calendar_google_sync.models import (
 )
 from tridentine_calendar_google_sync.plan_models import SyncPlan
 from tridentine_calendar_google_sync.test_bootstrap_plan_models import TestBootstrapAddPlan
+from tridentine_calendar_google_sync.test_bootstrap_run_spec import (
+    TestBootstrapRunSpecError,
+    verify_test_bootstrap_add_execution,
+)
+from tridentine_calendar_google_sync.test_bootstrap_run_spec_models import TestBootstrapAddRunSpec
+from tridentine_calendar_google_sync.test_calendar_prewrite_models import (
+    TestCalendarPrewriteSnapshot,
+)
 from tridentine_calendar_google_sync.test_single_update_plan_models import (
     SINGLE_UPDATE_CHANGED_FIELDS,
     TestSingleUpdatePlan,
@@ -866,6 +874,9 @@ def run_test_calendar_write(
     update_source: SourceCalendarInspection | None = None,
     update_snapshot: GoogleSnapshot | None = None,
     bootstrap_plan: TestBootstrapAddPlan | None = None,
+    bootstrap_profile: AcceptedSourceProfile | None = None,
+    bootstrap_source: SourceCalendarInspection | None = None,
+    prewrite_snapshot: TestCalendarPrewriteSnapshot | None = None,
     single_update_plan: TestSingleUpdatePlan | None = None,
     trusted_baseline: TrustedBaseline | None = None,
     read_policy: RetryPolicy | None = None,
@@ -913,6 +924,20 @@ def run_test_calendar_write(
     elif normal_plan is not None:
         raise TestWriteTransportError(
             "test_write_plan_operation_mismatch", "A normal Sync Plan requires a normal Run Spec"
+        )
+    elif isinstance(run_spec, TestBootstrapAddRunSpec):
+        if normal_snapshot is not None:
+            raise TestBootstrapRunSpecError(
+                "test_bootstrap_snapshot_required",
+                "Bootstrap ADD requires a dedicated prewrite snapshot",
+            )
+        verify_test_bootstrap_add_execution(
+            run_spec,
+            bootstrap_plan,
+            target,
+            bootstrap_profile=bootstrap_profile,
+            bootstrap_source=bootstrap_source,
+            prewrite_snapshot=prewrite_snapshot,
         )
     approve_any_test_write_run_spec(
         run_spec,
