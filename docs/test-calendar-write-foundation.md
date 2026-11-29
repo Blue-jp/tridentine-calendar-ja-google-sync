@@ -71,6 +71,25 @@ Bootstrap eligibility requires a complete, empty, non-Production Test prewrite s
 
 Trusted Baseline is unnecessary only for this first add to an empty Test Calendar. The Bootstrap Plan is non-executable and produces a distinct add-only private Run Spec after independent integrity checks. It cannot contain update or delete operations and cannot reach `events.patch`.
 
+For `run-test-calendar-write`, keep and supply the approved Bootstrap `--plan`,
+the build-time synthetic `--profile` and `--source` ICS, the saved
+`--prewrite-snapshot`, and the Test `--target-config`. Use `--profiles-dir` for
+a custom profile directory. Bootstrap requires the dedicated, complete prewrite
+snapshot wrapper from `inspect-test-calendar-prewrite`, including its empty
+Google snapshot. It rejects `--google-snapshot` and `--trusted-baseline`.
+
+Python callers of `run_test_calendar_write` pass the same independent inputs as
+`bootstrap_plan`, `bootstrap_profile`, `bootstrap_source` (the result of
+`inspect_source`), and `prewrite_snapshot` from `load_test_calendar_prewrite_snapshot`,
+alongside the existing target, confirmation and hash arguments. Before the CLI
+loads credentials or the runner uses the client, the verifier checks the saved
+snapshot and its contents, rebuilds the dedicated Plan, and compares the saved
+Run Spec's complete private operation with the ADD derived from the Source. This
+covers the Source reference, UID, summary, description, start and end dates, and
+event type. The runner still reads a fresh snapshot before import. If the
+calendar has changed since the snapshot was saved, it stops before sending a
+mutation.
+
 After the first add is separately approved and verified in a later stage, the bootstrap path is no longer eligible because the Test Calendar is nonempty. The next step is to build and explicitly trust a normal Test baseline from the matching Source 1 / Google 1 state. Production targets never enter bootstrap planning, and Phase 5C.0 performs no Google API call.
 
 ## Test-only single-update planning

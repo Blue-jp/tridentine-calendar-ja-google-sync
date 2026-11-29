@@ -29,6 +29,10 @@ from tridentine_calendar_google_sync.test_bootstrap_run_spec_models import (
 from tridentine_calendar_google_sync.test_calendar_prewrite import (
     verify_test_calendar_prewrite_snapshot,
 )
+from tridentine_calendar_google_sync.test_calendar_prewrite_io import (
+    parse_test_calendar_prewrite_snapshot_bytes,
+    render_test_calendar_prewrite_snapshot,
+)
 from tridentine_calendar_google_sync.test_calendar_prewrite_models import (
     TestCalendarPrewriteSnapshot,
 )
@@ -345,6 +349,48 @@ def build_test_bootstrap_add_run_spec(
     return run_spec
 
 
+def verify_test_bootstrap_add_execution(
+    run_spec: TestBootstrapAddRunSpec,
+    plan: TestBootstrapAddPlan | None,
+    target: TestWriteTargetConfig,
+    *,
+    bootstrap_profile: AcceptedSourceProfile | None,
+    bootstrap_source: SourceCalendarInspection | None,
+    prewrite_snapshot: TestCalendarPrewriteSnapshot | None,
+) -> None:
+    """Verify the saved operation against the build inputs before using a client."""
+
+    if (
+        plan is None
+        or bootstrap_profile is None
+        or bootstrap_source is None
+        or prewrite_snapshot is None
+    ):
+        raise TestBootstrapRunSpecError(
+            "test_bootstrap_inputs_required",
+            "Bootstrap ADD requires its Plan, profile, Source and saved prewrite snapshot",
+        )
+    if not isinstance(prewrite_snapshot, TestCalendarPrewriteSnapshot):
+        raise TestBootstrapRunSpecError(
+            "test_bootstrap_snapshot_required",
+            "Bootstrap ADD requires a dedicated prewrite snapshot",
+        )
+    verify_test_bootstrap_add_run_spec_plan(run_spec, plan)
+    # Apply the file reader's nested Google snapshot hash check to direct Python inputs too.
+    checked_snapshot = parse_test_calendar_prewrite_snapshot_bytes(
+        render_test_calendar_prewrite_snapshot(prewrite_snapshot).encode("utf-8")
+    )
+    expected = build_test_bootstrap_add_run_spec(
+        bootstrap_profile, bootstrap_source, checked_snapshot, plan, target
+    )
+    # Both specs bind the same Plan and target. Compare the private operation, including its values.
+    if run_spec.operation != expected.operation:
+        raise TestBootstrapRunSpecError(
+            "test_bootstrap_evidence_mismatch",
+            "Bootstrap ADD operation differs from the approved source artifacts",
+        )
+
+
 __all__ = [
     "TestBootstrapRunSpecError",
     "build_test_bootstrap_add_run_spec",
@@ -352,6 +398,7 @@ __all__ = [
     "calculate_test_bootstrap_add_run_spec_hash",
     "private_test_bootstrap_add_operation_data",
     "private_test_bootstrap_add_run_spec_data",
+    "verify_test_bootstrap_add_execution",
     "verify_test_bootstrap_add_run_spec",
     "verify_test_bootstrap_add_run_spec_plan",
 ]

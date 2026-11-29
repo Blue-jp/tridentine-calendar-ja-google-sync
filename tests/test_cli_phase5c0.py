@@ -288,6 +288,10 @@ def _run_stopped_write_cli(
     spec_path = write_test_bootstrap_add_run_spec(spec, tmp_path / "spec.json")
     plan_path = write_test_bootstrap_add_plan(bundle.plan, tmp_path / "plan.json")
     target_path = write_test_target_config(bundle.target, tmp_path / "target.toml")
+    profiles_dir = write_profile_directory(bundle.profile, tmp_path / "profiles")
+    snapshot_path = write_test_calendar_prewrite_snapshot(
+        bundle.prewrite_snapshot, tmp_path / "prewrite.json"
+    )
     journal_path, report_path = tmp_path / "journal.json", tmp_path / "report.json"
     monkeypatch.setattr(
         cli, "load_google_optional_bindings", lambda: SimpleNamespace(build_service=None)
@@ -303,6 +307,14 @@ def _run_stopped_write_cli(
             str(spec_path),
             "--plan",
             str(plan_path),
+            "--profile",
+            bundle.profile.profile_id,
+            "--profiles-dir",
+            str(profiles_dir),
+            "--source",
+            str(bundle.source_path),
+            "--prewrite-snapshot",
+            str(snapshot_path),
             "--target-config",
             str(target_path),
             "--token-file",
