@@ -7,6 +7,7 @@ import pytest
 from phase5d0_helpers import (
     build_single_update_bundle,
     build_single_update_prewrite_snapshot,
+    single_update_snapshot_document,
 )
 from test_test_write_transport_phase5a import _Client, _page, _raw_event, _retryable
 
@@ -66,6 +67,9 @@ def _run(bundle: Any, run_spec: Any, client: _Client, challenge: str) -> Any:
         current_plan_hash=run_spec.single_update_plan_hash,
         current_baseline_hash=run_spec.trusted_baseline_hash,
         single_update_plan=bundle.plan,
+        single_update_profile=bundle.updated_profile,
+        single_update_source=bundle.updated_source,
+        prewrite_snapshot=bundle.prewrite_snapshot,
         trusted_baseline=bundle.baseline,
         sleep=lambda _delay: None,
         jitter=lambda _maximum: 0.0,
@@ -74,16 +78,17 @@ def _run(bundle: Any, run_spec: Any, client: _Client, challenge: str) -> Any:
 
 def test_description_update_uses_list_get_patch_get_once(tmp_path: Path) -> None:
     bundle, run_spec, challenge = _prepared(tmp_path)
-    current = _raw_event(
-        run_spec.operation.current_state,
-        event_id=run_spec.operation.google_event_id,
-        etag=run_spec.operation.expected_etag,
+    (approved_event,) = bundle.updated_source.events
+    (snapshot_event,) = bundle.prewrite_snapshot.snapshot.events
+    current = dict(
+        single_update_snapshot_document(bundle.target.expected_target_fingerprint)["events"][0]
     )
-    desired = _raw_event(
-        run_spec.operation.desired_state,
-        event_id=run_spec.operation.google_event_id,
-        etag="fixture-etag-after-single-update",
-    )
+    current.pop("allDay")
+    desired = {
+        **current,
+        "description": approved_event.description,
+        "etag": "fixture-etag-after-single-update",
+    }
     client = _Client(
         list_queue=[_page([current])],
         get_queue=[current, desired],
@@ -99,10 +104,10 @@ def test_description_update_uses_list_get_patch_get_once(tmp_path: Path) -> None
     assert result.mutation_retry_count == 0
     assert [name for name, _values in client.calls] == ["list", "get", "patch", "get"]
     patch = client.calls[2][1]
-    assert patch["event_id"] == run_spec.operation.google_event_id
-    assert patch["etag"] == run_spec.operation.expected_etag
+    assert patch["event_id"] == snapshot_event.event_id
+    assert patch["etag"] == snapshot_event.etag
     assert patch["etag"] != "*"
-    assert patch["body"] == {"description": run_spec.operation.desired_state.description}
+    assert patch["body"] == {"description": approved_event.description}
     assert all(name != "import" for name, _values in client.calls)
     verify_test_write_execution_result(result)
 
@@ -125,6 +130,9 @@ def test_missing_dedicated_plan_or_baseline_stops_before_client_touch(
                 current_snapshot_hash=run_spec.current_snapshot_hash,
                 current_plan_hash=run_spec.single_update_plan_hash,
                 current_baseline_hash=run_spec.trusted_baseline_hash,
+                single_update_profile=bundle.updated_profile,
+                single_update_source=bundle.updated_source,
+                prewrite_snapshot=bundle.prewrite_snapshot,
                 sleep=lambda _delay: None,
                 jitter=lambda _maximum: 0.0,
                 **kwargs,
@@ -168,18 +176,19 @@ def test_production_reference_stops_before_client_touch(tmp_path: Path) -> None:
     assert client.calls == []
 
 
-def test_fresh_etag_mismatch_stops_before_patch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("changed_field", ["etag", "description"])
+def test_changed_prepatch_get_stops_before_patch(tmp_path: Path, changed_field: str) -> None:
     bundle, run_spec, challenge = _prepared(tmp_path)
     current = _raw_event(
         run_spec.operation.current_state,
         event_id=run_spec.operation.google_event_id,
         etag=run_spec.operation.expected_etag,
     )
-    changed = _raw_event(
-        run_spec.operation.current_state,
-        event_id=run_spec.operation.google_event_id,
-        etag="fixture-etag-concurrent-change",
-    )
+    changed = dict(current)
+    if changed_field == "etag":
+        changed["etag"] = "fixture-etag-concurrent-change"
+    else:
+        changed["description"] = bundle.updated_source.events[0].description
     client = _Client(list_queue=[_page([current])], get_queue=[changed])
 
     result = _run(bundle, run_spec, client, challenge)

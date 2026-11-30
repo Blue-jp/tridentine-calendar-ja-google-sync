@@ -100,6 +100,23 @@ Eligibility is deliberately narrow: one non-Production Test target, one complete
 
 The baseline remains ownership evidence and never stores Google event ID or ETag. The dedicated private Run Spec resolves both values from the current verified snapshot and binds the target, source, snapshot, trusted baseline, and single-update Plan hashes. It is fixed to add 0 / update 1 / delete 0 and can reach only the existing `events.patch` path. The public Plan and inspection output contain no raw UID, event text, Calendar ID, event ID, ETag, payload, endpoint, or local path.
 
+For a Single UPDATE through `run-test-calendar-write`, supply the updated
+synthetic `--profile` and `--source`, the saved `--prewrite-snapshot`, the
+approved dedicated `--plan`, the `--trusted-baseline`, and the `--target-config`.
+Use `--profiles-dir` for a custom profile directory. Python callers of
+`run_test_calendar_write` pass the updated profile as `single_update_profile`
+and the result of inspecting the updated Source as `single_update_source`,
+alongside `single_update_plan`, `trusted_baseline`, and `prewrite_snapshot`.
+Load the dedicated snapshot with `load_test_calendar_prewrite_snapshot`.
+
+Both entry points verify the dedicated snapshot and its nested Google snapshot.
+They rebuild the Plan and expected operation before the CLI loads credentials
+or the runner uses the client. The expected PATCH contains only the updated
+Source description. Its event ID, ETag and previous values come from the saved
+snapshot. The baseline establishes ownership of the UID and binds that snapshot;
+the original and updated Source files may have different hashes. The live
+preflight and the GET immediately before PATCH still check the observed event.
+
 The Plan is not executable. A later patch still requires the exact Test-only approval phrase, a fresh `events.get`, an exact non-wildcard `If-Match`, `sendUpdates="none"`, at most one mutation attempt, zero mutation retries, and post-patch read-back. Phase 5D.0 uses only synthetic inputs and mock transport and performs no OAuth flow or Google Calendar API call.
 
 ## Narrow Google adapter
