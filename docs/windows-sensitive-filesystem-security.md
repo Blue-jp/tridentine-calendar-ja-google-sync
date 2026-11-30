@@ -52,6 +52,15 @@ verified parent and must match the published handle. Initial publication never
 overwrites; token refresh replaces only when explicitly requested.
 There is no warning-only or unchecked publication fallback.
 
+The writer requests deletion on its temporary handle if verification, writing,
+or rename preparation fails before the native rename. It also does so when
+Windows explicitly reports a create-only name collision. Once the rename has
+succeeded, or its outcome is unknown, the writer closes the handle without
+requesting deletion. A failed final check still raises an error. The output may
+exist with unverified identity or ACL. Callers must verify it before use and
+cannot assume absence or restoration of a replaced file. The writer does not
+automatically retry or roll back publication.
+
 A path-returning preflight validator is not an authorization capability. Every content
 reader, writer, refresh replacement, and exact-artifact cleanup repeats policy checks
 while holding the handles used for the security-critical operation. Exact-artifact

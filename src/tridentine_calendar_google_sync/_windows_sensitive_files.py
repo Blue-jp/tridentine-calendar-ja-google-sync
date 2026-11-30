@@ -1642,22 +1642,28 @@ if sys.platform == "win32":
         *,
         overwrite: bool,
     ) -> None:
-        destination = _validate_path_form(destination_path)
-        encoded_name = str(destination).encode("utf-16-le")
-        file_name_offset = _FileRenameInfo.FileName.offset
-        buffer_size = max(
-            ctypes.sizeof(_FileRenameInfo),
-            file_name_offset + len(encoded_name) + ctypes.sizeof(wintypes.WCHAR),
-        )
-        buffer = ctypes.create_string_buffer(buffer_size)
-        info = ctypes.cast(buffer, ctypes.POINTER(_FileRenameInfo)).contents
-        info.FlagsOrReplaceIfExists = int(overwrite)
-        # User-mode FileRenameInfo uses a full absolute target with a null
-        # RootDirectory here.  The caller rechecks the bound ancestor chain
-        # before publication and re-binds the final file ID afterward.
-        info.RootDirectory = None
-        info.FileNameLength = len(encoded_name)
-        ctypes.memmove(ctypes.addressof(buffer) + file_name_offset, encoded_name, len(encoded_name))
+        try:
+            destination = _validate_path_form(destination_path)
+            encoded_name = str(destination).encode("utf-16-le")
+            file_name_offset = _FileRenameInfo.FileName.offset
+            buffer_size = max(
+                ctypes.sizeof(_FileRenameInfo),
+                file_name_offset + len(encoded_name) + ctypes.sizeof(wintypes.WCHAR),
+            )
+            buffer = ctypes.create_string_buffer(buffer_size)
+            info = ctypes.cast(buffer, ctypes.POINTER(_FileRenameInfo)).contents
+            info.FlagsOrReplaceIfExists = int(overwrite)
+            # FileRenameInfo takes an absolute destination with a null RootDirectory.
+            info.RootDirectory = None
+            info.FileNameLength = len(encoded_name)
+            ctypes.memmove(
+                ctypes.addressof(buffer) + file_name_offset, encoded_name, len(encoded_name)
+            )
+        except BaseException:
+            _mark_for_deletion(handle)
+            raise
+
+        # After entering the native call, the handle may already refer to the published file.
         if not _SetFileInformationByHandle(
             handle,
             _FILE_RENAME_INFO_CLASS,
@@ -1666,6 +1672,9 @@ if sys.platform == "win32":
         ):
             error = ctypes.get_last_error()
             if error in _COLLISION_ERRORS:
+                if not overwrite:
+                    # A native create-only collision proves this handle still names our temp.
+                    _mark_for_deletion(handle)
                 _fail(
                     "sensitive_output_exists",
                     "sensitive output already exists and overwrite is disabled",
@@ -1864,7 +1873,6 @@ if sys.platform == "win32":
             if temp_handle is None or temp_handle.value is None or temp_path is None:
                 _fail("sensitive_temp_unavailable", "sensitive temporary file is unavailable")
             with temp_handle:
-                published = False
                 try:
                     _verify_regular_file(temp_handle.value, temp_path)
                     _verify_child_binding(
@@ -1900,43 +1908,31 @@ if sys.platform == "win32":
                             "sensitive output destination changed during publication",
                         )
                     _verify_bound_parent(parent)
-                    _rename_handle(
-                        temp_handle.value,
-                        path,
-                        overwrite=overwrite,
-                    )
-                    published = True
-                    _verify_bound_parent(parent)
-                    _verify_child_binding(
-                        parent.handle,
-                        temp_handle.value,
-                        path.name,
-                    )
-                    _verify_regular_file(temp_handle.value, path)
-                    if private_acl:
-                        _verify_private_acl(
-                            temp_handle.value,
-                            require_protected=True,
-                            require_write=True,
-                        )
-                    else:
-                        _verify_integrity_acl(
-                            temp_handle.value,
-                            require_protected=True,
-                            require_write=True,
-                        )
-                    if _identity(temp_handle.value) == parent.identity:
-                        _fail(
-                            "sensitive_path_identity_mismatch",
-                            "sensitive output identity is invalid",
-                        )
                 except BaseException:
-                    try:
-                        _mark_for_deletion(temp_handle.value)
-                    except WindowsSensitiveFileError:
-                        if not published:
-                            raise
+                    _mark_for_deletion(temp_handle.value)
                     raise
+
+                _rename_handle(temp_handle.value, path, overwrite=overwrite)
+                _verify_bound_parent(parent)
+                _verify_child_binding(parent.handle, temp_handle.value, path.name)
+                _verify_regular_file(temp_handle.value, path)
+                if private_acl:
+                    _verify_private_acl(
+                        temp_handle.value,
+                        require_protected=True,
+                        require_write=True,
+                    )
+                else:
+                    _verify_integrity_acl(
+                        temp_handle.value,
+                        require_protected=True,
+                        require_write=True,
+                    )
+                if _identity(temp_handle.value) == parent.identity:
+                    _fail(
+                        "sensitive_path_identity_mismatch",
+                        "sensitive output identity is invalid",
+                    )
 
     def windows_sensitive_path_identity(
         path: Path,
