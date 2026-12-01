@@ -8,6 +8,7 @@ import os
 import stat
 import traceback
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -468,27 +469,29 @@ def test_posix_pair_helper_has_no_rollback_or_retry_calls() -> None:
         )
 
 
-@pytest.fixture
-def windows_bundle(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Detect bundle attempts to inspect, remove or restore final outputs."""
-    monkeypatch.setattr(token_io, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(token_io, "_write_posix_token_bundle", _forbidden)
+@contextmanager
+def windows_bundle() -> Iterator[None]:
+    """Guard the bundle call while leaving pytest's temporary path handling alone."""
     recovery = Mock(side_effect=_forbidden)
-    for name in (
-        "_remove_exact_new_artifact",
-        "remove_sensitive_file_if_matches",
-        "load_production_write_token_generation_state",
-        "load_production_write_authorized_user_token",
-        "atomic_write_private_text",
-    ):
-        monkeypatch.setattr(token_io, name, recovery)
-    for name in ("unlink", "replace", "rename"):
-        monkeypatch.setattr(Path, name, recovery)
-    yield
-    recovery.assert_not_called()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(token_io, "os", SimpleNamespace(name="nt"))
+        patch.setattr(token_io, "_write_posix_token_bundle", _forbidden)
+        for name in (
+            "_remove_exact_new_artifact",
+            "remove_sensitive_file_if_matches",
+            "load_production_write_token_generation_state",
+            "load_production_write_authorized_user_token",
+            "atomic_write_private_text",
+        ):
+            patch.setattr(token_io, name, recovery)
+        for name in ("unlink", "replace", "rename"):
+            patch.setattr(Path, name, recovery)
+        try:
+            yield
+        finally:
+            recovery.assert_not_called()
 
 
-@pytest.mark.usefixtures("windows_bundle")
 @pytest.mark.parametrize("stage", ("state", "token"))
 @pytest.mark.parametrize("publish", (False, True), ids=("before-publication", "after-publication"))
 @pytest.mark.parametrize("failure", ("leaf-error", "os-error", "interrupt"))
@@ -521,11 +524,11 @@ def test_windows_bundle_stops_at_failing_writer_and_preserves_outputs(
     monkeypatch.setattr(token_io, "write_production_write_token_generation_state", write)
     monkeypatch.setattr(token_io, "write_production_write_authorized_user_token", write)
     if failure == "interrupt":
-        with pytest.raises(KeyboardInterrupt) as interrupted:
+        with pytest.raises(KeyboardInterrupt) as interrupted, windows_bundle():
             token_io.write_production_write_token_bundle(token, token_path, state, state_path)
         assert interrupted.value is interrupt
     else:
-        with pytest.raises(token_io.ProductionWriteTokenIOError) as caught:
+        with pytest.raises(token_io.ProductionWriteTokenIOError) as caught, windows_bundle():
             token_io.write_production_write_token_bundle(token, token_path, state, state_path)
         assert caught.value.code == "production_write_token_bundle_write_failed"
         assert caught.value.completed_output_count == (0 if stage == "state" else 1)
@@ -540,7 +543,6 @@ def test_windows_bundle_stops_at_failing_writer_and_preserves_outputs(
     assert published == prior_outputs + ([failed_path] if publish else [])
 
 
-@pytest.mark.usefixtures("windows_bundle")
 @pytest.mark.parametrize("state_at_failure", ("own", "identical", "different"))
 @pytest.mark.parametrize("same_token", (True, False), ids=("identical-token", "different-token"))
 def test_windows_bundle_preserves_foreign_objects_after_state_writer_returns(
@@ -573,7 +575,7 @@ def test_windows_bundle_preserves_foreign_objects_after_state_writer_returns(
 
     monkeypatch.setattr(token_io, "write_production_write_token_generation_state", write_state)
     monkeypatch.setattr(token_io, "write_production_write_authorized_user_token", fail_token)
-    with pytest.raises(token_io.ProductionWriteTokenIOError) as caught:
+    with pytest.raises(token_io.ProductionWriteTokenIOError) as caught, windows_bundle():
         token_io.write_production_write_token_bundle(token, token_path, state, state_path)
     assert caught.value.code == "production_write_token_bundle_write_failed"
     assert caught.value.completed_output_count == 1 and caught.value.publication_possible is True
