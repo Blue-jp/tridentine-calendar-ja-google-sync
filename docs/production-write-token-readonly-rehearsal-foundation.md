@@ -30,7 +30,7 @@ The operational authorization entry point accepts no caller-injected authorizer 
 
 ## Repository-external token and credential handling
 
-The credential input, token output, and nonsecret token-generation state are explicit, distinct, absolute repository-external paths. Relative or URL-like paths, repository or repository-parent paths, symlinks, overwrite, and path collisions are rejected. Credential content is read-only and is never copied or rewritten. Token creation is no-overwrite and uses private local permissions. On POSIX, token and generation-state creation now use the retained-directory publisher and require an existing effective-user-owned 0700 parent. The state-first pair is not an atomic transaction: a persistence failure may leave state and/or token material, and the POSIX bundle does not automatically delete final outputs or retry. Its safe error preserves publication uncertainty and the count of completed writer calls. Windows keeps its existing writer/ACL/recovery behavior. Explicit token replacement during refresh is unchanged and remains a separate unresolved boundary. See [POSIX private-artifact security](posix-private-artifact-security.md).
+The credential input, token output, and nonsecret token-generation state are explicit, distinct, absolute repository-external paths. Relative or URL-like paths, repository or repository-parent paths, symlinks, overwrite, and path collisions are rejected. Credential content is read-only and is never copied or rewritten. Token creation is no-overwrite and uses private local permissions. On POSIX, token and generation-state creation now use the retained-directory publisher and require an existing effective-user-owned 0700 parent. The state-first pair is not an atomic transaction: a persistence failure may leave state and/or token material, and the POSIX bundle does not automatically delete final outputs or retry. Its safe error preserves publication uncertainty and the count of completed writer calls. On Windows, the bundle also leaves both final paths alone after a writer fails and reports how many writers returned normally on an ordinary exception. Explicit token replacement during refresh is unchanged and remains a separate unresolved boundary. See [Windows sensitive filesystem security](windows-sensitive-filesystem-security.md) and [POSIX private-artifact security](posix-private-artifact-security.md).
 
 Raw access tokens, refresh tokens, client secrets, full client IDs, Authorization headers, token hashes, credential hashes, Calendar IDs, Event IDs, ETags, and absolute paths are never written to stdout, stderr, generation state, public reports, or Git.
 
@@ -161,7 +161,7 @@ Linux, from before state creation through token creation and the final checkpoin
 This does not acquire a second lock inside leaf writers or change refresh locking.
 Busy/unverified locks stop; prior writes remain and their conservative publication
 flag/count are reported. A failure after two normally returned writers is still
-an error, never a completed transaction. Windows bundle recovery is unchanged.
+an error, never a completed transaction. Unit 4O changed only the Linux path.
 Authorizer/provider activity before this persistence call is not newly locked, and
 failed pairs gain no persistent recovery marker. Standalone writers, reconciliation,
 noncooperating changes, directory replacement and filesystem/durability boundaries

@@ -512,7 +512,7 @@ def _remove_exact_new_artifact(
     private: bool,
     integrity: bool,
 ) -> bool:
-    """Remove only a regular, non-symlink artifact matching this invocation."""
+    """Remove a regular file matching the expected content and access policy."""
 
     try:
         return remove_sensitive_file_if_matches(
@@ -599,9 +599,8 @@ def write_production_write_token_bundle(
 ) -> tuple[Path, Path]:
     """Create generation state first, then token; this is not an atomic pair commit.
 
-    POSIX stops without final-output deletion after any writer failure and retains
-    conservative publication evidence. Windows keeps the existing exact-artifact
-    recovery path. Neither branch is a new crash-recovery or refresh protocol.
+    A writer failure can leave either output in place. The bundle reports
+    completed writer calls and does not remove or retry final outputs.
     """
 
     token_output = Path(token_path)
@@ -641,48 +640,28 @@ def write_production_write_token_bundle(
             "Production write-token bundle paths are unsafe or unavailable",
         ) from None
 
-    state_bytes = render_production_write_token_generation_state_json(state).encode("utf-8")
-    token_bytes = render_production_write_authorized_user_token_json(token).encode("utf-8")
+    # Both documents must be serializable as UTF-8 before either writer starts.
+    render_production_write_token_generation_state_json(state).encode("utf-8")
+    render_production_write_authorized_user_token_json(token).encode("utf-8")
     if os.name == "posix":
         return _write_posix_token_bundle(token, validated_token, state, validated_state)
-    state_created = False
-    token_attempted = False
+    completed_output_count = 0
     try:
         write_production_write_token_generation_state(state, validated_state)
-        state_created = True
-        token_attempted = True
+        completed_output_count = 1
         write_production_write_authorized_user_token(
             token,
             validated_token,
             overwrite=False,
         )
-    except Exception as exc:
-        token_removed = (
-            _remove_exact_new_artifact(
-                validated_token,
-                token_bytes,
-                private=True,
-                integrity=False,
-            )
-            if token_attempted
-            else True
-        )
-        state_removed = (
-            _remove_exact_new_artifact(
-                validated_state,
-                state_bytes,
-                private=False,
-                integrity=True,
-            )
-            if state_created
-            else True
-        )
-        if not token_removed or not state_removed:
-            raise ProductionWriteTokenIOError(
-                "production_write_token_bundle_recovery_failed",
-                "Production write-token bundle could not be recovered safely",
-            ) from exc
-        raise
+    except Exception:
+        raise ProductionWriteTokenIOError(
+            "production_write_token_bundle_write_failed",
+            "Production write-token bundle could not be completed safely. "
+            "Outputs may exist; do not retry or remove them automatically.",
+            publication_possible=True if completed_output_count else None,
+            completed_output_count=completed_output_count,
+        ) from None
     return validated_token, validated_state
 
 
