@@ -80,9 +80,14 @@ class LoadedSourceBytes:
     size: int
 
 
-def _reject_nonlocal_source_text(value: str) -> None:
+def _reject_nonlocal_source_text(value: str, *, normalized_windows: bool = False) -> None:
     lowered = value.casefold()
-    if "://" in value or lowered.startswith("file:") or value.startswith(("\\\\", "//")):
+    if (
+        "://" in value
+        or lowered.startswith("file:")
+        or value.startswith(("\\\\", "//"))
+        or (normalized_windows and lowered.partition("/")[0] in {"http:", "https:"})
+    ):
         raise SourceInputError("nonlocal_source", "source must be a local filesystem path")
     if "\x00" in value:
         raise SourceInputError("invalid_source_path", "source path is invalid")
@@ -92,6 +97,9 @@ def _checked_source_path(source: str | Path) -> Path:
     if isinstance(source, str):
         _reject_nonlocal_source_text(source)
     path = Path(source)
+    if os.name == "nt":
+        # as_posix() uses // for UNC and leaves a URL's scheme as its first component.
+        _reject_nonlocal_source_text(path.as_posix(), normalized_windows=True)
     try:
         if path.is_symlink():
             raise SourceInputError("source_symlink", "symbolic-link source files are not accepted")
