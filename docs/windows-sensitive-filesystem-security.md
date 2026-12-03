@@ -61,6 +61,23 @@ exist with unverified identity or ACL. Callers must verify it before use and
 cannot assume absence or restoration of a replaced file. The writer does not
 automatically retry or roll back publication.
 
+The create-only Production token bundle writes generation state first and starts
+the token writer only after the state writer returns. If either writer raises
+an ordinary exception, the bundle raises `ProductionWriteTokenIOError` with
+code `production_write_token_bundle_write_failed`. Its two evidence fields
+describe the progress of this call.
+
+| Writer that raised | `publication_possible` | `completed_output_count` | What the caller knows |
+| --- | --- | --- | --- |
+| Generation state | `None` | `0` | State publication is uncertain. This call never started the token writer. |
+| Token | `True` | `1` | The state writer returned. Token publication is uncertain. |
+
+The count records writer calls that returned normally. Either writer can publish
+before it raises. The bundle leaves both final paths alone on failure.
+Interruptions such as `KeyboardInterrupt` propagate unchanged. Reconcile the files
+before any further use. The bundle provides no automatic retry, deletion,
+restoration, or recovery command.
+
 A path-returning preflight validator is not an authorization capability. Every content
 reader, writer, refresh replacement, and exact-artifact cleanup repeats policy checks
 while holding the handles used for the security-critical operation. Exact-artifact

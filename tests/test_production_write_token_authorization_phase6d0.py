@@ -403,7 +403,7 @@ def test_private_files_are_atomic_private_and_public_report_is_redacted(
     )
 
 
-def test_second_bundle_write_failure_retains_platform_recovery_contract(
+def test_second_bundle_write_failure_retains_state_and_reports_partial_publication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -439,14 +439,10 @@ def test_second_bundle_write_failure_retains_platform_recovery_contract(
         )
     assert authorizer.calls == 1
     assert not paths["write"].exists()
-    if os.name == "posix":
-        assert captured.value.code == "production_write_token_bundle_write_failed"
-        assert captured.value.publication_possible is True
-        assert captured.value.completed_output_count == 1
-        assert paths["generation"].is_file()
-    else:
-        assert captured.value.code == "injected_second_write_failure"
-        assert not paths["generation"].exists()
+    assert paths["generation"].is_file()
+    assert captured.value.code == "production_write_token_bundle_write_failed"
+    assert captured.value.publication_possible is True
+    assert captured.value.completed_output_count == 1
 
 
 @pytest.mark.parametrize(
