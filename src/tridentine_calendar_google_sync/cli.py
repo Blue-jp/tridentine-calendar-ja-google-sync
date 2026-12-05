@@ -1363,13 +1363,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _safe_output_path(output: str) -> Path:
+def _reject_nonlocal_output_text(output: str, *, normalized_windows: bool = False) -> None:
     lowered = output.casefold()
-    if "://" in output or lowered.startswith("file:") or output.startswith(("\\\\", "//")):
+    if (
+        "://" in output
+        or lowered.startswith("file:")
+        or output.startswith(("\\\\", "//"))
+        or (normalized_windows and lowered.partition("/")[0] in {"http:", "https:"})
+    ):
         raise SourceInputError("nonlocal_output", "output must be a local filesystem path")
     if "\x00" in output:
         raise SourceInputError("invalid_output_path", "output path is invalid")
+
+
+def _safe_output_path(output: str) -> Path:
+    _reject_nonlocal_output_text(output)
     path = Path(output)
+    if os.name == "nt":
+        _reject_nonlocal_output_text(path.as_posix(), normalized_windows=True)
     try:
         if path.is_symlink():
             raise SourceInputError("output_symlink", "symbolic-link output files are not accepted")
