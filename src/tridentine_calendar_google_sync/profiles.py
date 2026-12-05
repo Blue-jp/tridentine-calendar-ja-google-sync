@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import tomllib
 from copy import deepcopy
@@ -32,9 +33,14 @@ class ProfileError(ValueError):
         super().__init__(public_message)
 
 
-def _reject_nonlocal_text_path(value: str) -> None:
+def _reject_nonlocal_text_path(value: str, *, normalized_windows: bool = False) -> None:
     lowered = value.casefold()
-    if "://" in value or lowered.startswith("file:") or value.startswith(("\\\\", "//")):
+    if (
+        "://" in value
+        or lowered.startswith("file:")
+        or value.startswith(("\\\\", "//"))
+        or (normalized_windows and lowered.partition("/")[0] in {"http:", "https:"})
+    ):
         raise ProfileError("nonlocal_profile_path", "profile directory must be a local path")
     if "\x00" in value:
         raise ProfileError("invalid_profile_path", "profile directory is invalid")
@@ -147,6 +153,9 @@ def load_profile(
         if isinstance(profiles_dir, str):
             _reject_nonlocal_text_path(profiles_dir)
         directory = Path(profiles_dir)
+        if os.name == "nt":
+            # as_posix() exposes mixed-separator UNC roots and normalized URL schemes.
+            _reject_nonlocal_text_path(directory.as_posix(), normalized_windows=True)
         try:
             if directory.is_symlink():
                 raise ProfileError(
