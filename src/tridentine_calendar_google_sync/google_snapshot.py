@@ -424,9 +424,10 @@ def parse_google_snapshot_bytes(raw_bytes: bytes) -> GoogleSnapshot:
         ) from exc
 
 
-def _reject_nonlocal_path(value: str) -> None:
+def _reject_nonlocal_path(value: str, *, normalized_windows: bool = False) -> None:
     lowered = value.casefold()
-    if "//" in value or "://" in value or lowered.startswith("file:"):
+    windows_web_scheme = normalized_windows and lowered.partition("\\")[0] in {"http:", "https:"}
+    if "//" in value or "://" in value or lowered.startswith("file:") or windows_web_scheme:
         raise GoogleSnapshotInputError(
             "nonlocal_google_snapshot",
             "Google snapshot must be a local filesystem path",
@@ -450,6 +451,9 @@ def load_google_snapshot(
     if isinstance(source, str):
         _reject_nonlocal_path(source)
     path = Path(source)
+    if os.name == "nt":
+        # Use the native spelling so normalized UNC paths retain the backslash-UNC error.
+        _reject_nonlocal_path(str(path), normalized_windows=True)
     try:
         if path.is_symlink():
             raise GoogleSnapshotInputError(
