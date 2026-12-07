@@ -565,6 +565,10 @@ def _raw_event_matches_state(
     return compatible
 
 
+def _is_nonempty_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
 def _read_back_finding(
     state: TestWriteManagedState,
     raw: Mapping[str, object],
@@ -579,7 +583,7 @@ def _read_back_finding(
         return "test_write_read_back_mismatch"
     if raw.get("colorId") is not None or raw.get("eventLabelId") is not None:
         return "unexpected_event_color_or_label"
-    if not isinstance(raw.get("etag"), str) or not raw.get("etag"):
+    if not _is_nonempty_string(raw.get("etag")):
         return "test_write_read_back_etag_missing"
     return None
 
@@ -1155,6 +1159,7 @@ def run_test_calendar_write(
                         "write_outcome_uncertain",
                         "Test import outcome could not be verified",
                     )
+                recovered = matches[0]
             else:
                 event_id = run_spec.operation.google_event_id
                 if event_id is None:
@@ -1171,19 +1176,22 @@ def run_test_calendar_write(
                     sleep=sleep,
                     jitter=jitter,
                 )
-                if (
-                    recovered.get("id") != event_id
-                    or not _raw_event_matches_state(
-                        desired,
-                        recovered,
-                        require_clean_observations=True,
-                    )
-                    or not isinstance(recovered.get("etag"), str)
+                if recovered.get("id") != event_id or not _raw_event_matches_state(
+                    desired,
+                    recovered,
+                    require_clean_observations=True,
                 ):
                     raise TestWriteTransportError(
                         "write_outcome_uncertain",
                         "Test patch outcome could not be verified",
                     )
+            if not _is_nonempty_string(recovered.get("id")) or not _is_nonempty_string(
+                recovered.get("etag")
+            ):
+                raise TestWriteTransportError(
+                    "write_outcome_uncertain",
+                    "Test write recovery requires an event ID and ETag",
+                )
             journal = _append(
                 journal,
                 counters,
