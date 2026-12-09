@@ -25,6 +25,7 @@ from tridentine_calendar_google_sync.google_test_write_client import (
 from tridentine_calendar_google_sync.google_test_write_client import (
     TestWriteClientError as ClientError,
 )
+from tridentine_calendar_google_sync.sensitive_paths import atomic_write_private_text
 from tridentine_calendar_google_sync.test_bootstrap_run_spec import (
     build_test_bootstrap_add_run_spec,
 )
@@ -41,13 +42,19 @@ from tridentine_calendar_google_sync.test_write_approval_dispatch import (
     any_test_write_approval_challenge,
 )
 from tridentine_calendar_google_sync.test_write_journal import (
+    load_test_write_journal,
     parse_test_write_journal_bytes,
     render_test_write_journal_json,
+    write_test_write_journal,
 )
 from tridentine_calendar_google_sync.test_write_models import (
     TestWriteManagedState as ManagedState,
 )
-from tridentine_calendar_google_sync.test_write_report import build_test_write_json_report
+from tridentine_calendar_google_sync.test_write_report import (
+    build_test_write_json_report,
+    render_test_write_json_report,
+    verify_test_write_json_report,
+)
 from tridentine_calendar_google_sync.test_write_run_spec import (
     TestWriteRunSpecError as RunSpecError,
 )
@@ -61,6 +68,9 @@ from tridentine_calendar_google_sync.test_write_spec_dispatch import (
     TestWriteSpecDispatchError as SpecDispatchError,
 )
 from tridentine_calendar_google_sync.test_write_spec_dispatch import load_any_test_write_run_spec
+from tridentine_calendar_google_sync.test_write_transport import (
+    TestWriteExecutionResult as ExecutionResult,
+)
 from tridentine_calendar_google_sync.test_write_transport import (
     TestWriteExecutionState as ExecutionState,
 )
@@ -410,27 +420,108 @@ def test_add_read_back_mismatch_stops_without_second_import_or_rollback(
     assert result.journal.rollback_available is False
 
 
+def _recovery_observation(
+    desired: ManagedState, event_id: str, field: str | None, value: object
+) -> dict[str, object]:
+    event = _raw_event(desired, event_id=event_id, etag="fixture-etag-recovered")
+    if field is not None:
+        if value is None:
+            del event[field]
+        else:
+            event[field] = value
+    return event
+
+
+def _assert_recovery_result(
+    tmp_path: Path, result: ExecutionResult, client: _Client, *, recovered: bool
+) -> None:
+    assert result.state is (ExecutionState.SUCCEEDED if recovered else ExecutionState.UNCERTAIN)
+    assert (
+        result.success is result.read_back_verified is result.recovered_after_uncertain is recovered
+    )
+    assert result.stopped is (not recovered)
+    code = "write_outcome_uncertain"
+    assert result.safe_findings == (() if recovered else (code,))
+    verify_test_write_execution_result(result)
+    rendered = render_test_write_json_report(result)
+    journal_path = write_test_write_journal(result.journal, tmp_path / "journal.json")
+    report_path = tmp_path / "report.json"
+    atomic_write_private_text(report_path, rendered, overwrite=False)
+    journal = load_test_write_journal(journal_path)
+    report = json.loads(report_path.read_bytes())
+    verify_test_write_json_report(report, journal)
+    assert journal == result.journal
+    assert journal.schema_version == result.schema_version == report["schema_version"] == "1.0"
+    assert journal.state.value == ("completed" if recovered else "uncertain")
+    assert report["state"] == result.state.value
+    assert report["success"] is result.success
+    assert report["stopped"] is result.stopped
+    assert report["read_back_verified"] is result.read_back_verified
+    assert report["recovered_after_uncertain"] is journal.recovered_after_uncertain is recovered
+    assert report["safe_findings"] == list(result.safe_findings)
+    assert [(x.phase.value, x.status.value, x.safe_error_code) for x in journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "uncertain", code),
+        ("uncertain_check", "recovered" if recovered else "uncertain", None if recovered else code),
+    ]
+    # _prepare counts one preflight snapshot read before these recorded client calls.
+    assert (
+        result.api_call_count
+        == journal.api_call_count
+        == report["api_call_count"]
+        == len(client.calls) + 1
+    )
+    assert result.read_retry_count == journal.read_retry_count == report["read_retry_count"] == 0
+    assert (
+        result.mutation_attempt_count
+        == journal.mutation_attempt_count
+        == report["mutation_attempt_count"]
+        == 1
+    )
+    assert (
+        result.mutation_retry_count
+        == journal.mutation_retry_count
+        == report["mutation_retry_count"]
+        == 0
+    )
+    assert report["journal_hash"] == journal.journal_content_hash
+    assert report["result_hash"] == result.result_content_hash
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param(None, None, id="complete"),
+        pytest.param("id", None, id="missing-id"),
+        pytest.param("id", "", id="empty-id"),
+        pytest.param("id", 42, id="nonstring-id"),
+        pytest.param("etag", None, id="missing-etag"),
+        pytest.param("etag", "", id="empty-etag"),
+        pytest.param("etag", 42, id="nonstring-etag"),
+    ],
+)
 def test_import_response_loss_recovers_only_by_exact_uid_lookup(
-    tmp_path: Any,
+    tmp_path: Path,
     synthetic_profile_factory: Any,
     monkeypatch: pytest.MonkeyPatch,
+    field: str | None,
+    value: object,
 ) -> None:
     spec, bundle, target, challenge = _prepare(
         tmp_path, synthetic_profile_factory, monkeypatch, update=False
     )
     desired = spec.operation.desired_state
+    assert desired.ical_uid != SYNTHETIC_EVENT_ID
+    event = _recovery_observation(desired, SYNTHETIC_EVENT_ID, field, value)
     client = _Client(
         import_queue=[_retryable("events.import")],
-        list_queue=[_page([_raw_event(desired)])],
+        list_queue=[_page([event])],
     )
     result = _run(spec, bundle, target, client, challenge)
 
-    assert result.success is True
-    assert result.recovered_after_uncertain is True
-    assert result.read_back_verified is True
-    assert result.mutation_attempt_count == 1
-    assert result.mutation_retry_count == 0
     assert [name for name, _values in client.calls] == ["import", "list"]
+    assert client.calls[-1][1] == {"ical_uid": desired.ical_uid, "page_token": None}
+    _assert_recovery_result(tmp_path, result, client, recovered=field is None)
 
 
 @pytest.mark.parametrize("mode", ("missing", "duplicate", "mismatch"))
@@ -459,6 +550,9 @@ def test_import_uncertain_nonexact_lookup_stops_without_second_import(
 
     expected_state = ExecutionState.FAILED if mode == "duplicate" else ExecutionState.UNCERTAIN
     assert result.state is expected_state
+    expected_code = "duplicate_identity" if mode == "duplicate" else "write_outcome_uncertain"
+    assert result.safe_findings == (expected_code,)
+    assert result.journal.entries[-1].safe_error_code == expected_code
     assert result.success is False
     assert result.stopped is True
     assert result.mutation_retry_count == 0
@@ -619,10 +713,22 @@ def test_http_412_stops_with_no_patch_retry_or_success(
     assert [name for name, _values in client.calls].count("patch") == 1
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param(None, None, id="complete"),
+        pytest.param("etag", None, id="missing-etag"),
+        pytest.param("etag", "", id="empty-etag"),
+        pytest.param("etag", 42, id="nonstring-etag"),
+        pytest.param("id", "other-fixture-id", id="different-id"),
+    ],
+)
 def test_patch_response_loss_recovers_by_read_without_second_patch(
-    tmp_path: Any,
+    tmp_path: Path,
     synthetic_profile_factory: Any,
     monkeypatch: pytest.MonkeyPatch,
+    field: str | None,
+    value: object,
 ) -> None:
     spec, bundle, target, challenge = _prepare(
         tmp_path, synthetic_profile_factory, monkeypatch, update=True
@@ -632,20 +738,19 @@ def test_patch_response_loss_recovers_by_read_without_second_patch(
         event_id=spec.operation.google_event_id,
         etag=spec.operation.expected_etag,
     )
-    desired = _raw_event(
-        spec.operation.desired_state,
-        event_id=spec.operation.google_event_id,
-        etag="fixture-etag-recovered",
+    desired = _recovery_observation(
+        spec.operation.desired_state, spec.operation.google_event_id, field, value
     )
     client = _Client(get_queue=[current, desired], patch_queue=[_retryable("events.patch")])
 
     result = _run(spec, bundle, target, client, challenge)
 
-    assert result.success is True
-    assert result.recovered_after_uncertain is True
-    assert result.mutation_attempt_count == 1
-    assert result.mutation_retry_count == 0
-    assert [name for name, _values in client.calls].count("patch") == 1
+    assert [name for name, _values in client.calls] == ["get", "patch", "get"]
+    assert all(values["event_id"] == spec.operation.google_event_id for _, values in client.calls)
+    assert client.calls[1][1]["etag"] == spec.operation.expected_etag
+    if field is None:
+        assert desired["etag"] != spec.operation.expected_etag
+    _assert_recovery_result(tmp_path, result, client, recovered=field is None)
 
 
 def test_patch_response_loss_mismatch_stops_without_second_patch_or_rollback(
