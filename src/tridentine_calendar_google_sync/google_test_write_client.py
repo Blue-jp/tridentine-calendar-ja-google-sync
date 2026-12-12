@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 from datetime import date as Date
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeGuard, cast
 
 from tridentine_calendar_google_sync.google_errors import (
     SafeGoogleError,
@@ -77,8 +77,21 @@ class TestCalendarWriteClient(Protocol):
         """Execute one Test-only events.patch mutation with exact If-Match."""
 
 
+class _InvalidMutationResponse(SafeGoogleError):
+    """The mutation's execute call returned a value that failed the shape check."""
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(
+            status=None, reason="invalid_response", retryable=False, attempt=1, operation=operation
+        )
+
+
+def _is_response_mapping(response: object) -> TypeGuard[Mapping[str, object]]:
+    return isinstance(response, Mapping) and all(isinstance(key, str) for key in response)
+
+
 def _validated_mapping(response: object, *, operation: str) -> Mapping[str, object]:
-    if not isinstance(response, Mapping) or not all(isinstance(key, str) for key in response):
+    if not _is_response_mapping(response):
         raise SafeGoogleError(
             status=None,
             reason="invalid_response",
@@ -86,7 +99,7 @@ def _validated_mapping(response: object, *, operation: str) -> Mapping[str, obje
             attempt=1,
             operation=operation,
         )
-    return cast(Mapping[str, object], response)
+    return response
 
 
 def _validated_all_day_boundary(value: object, *, name: str) -> Date:
@@ -298,8 +311,9 @@ class GoogleTestCalendarWriteClient:
                 )
                 .execute(num_retries=0)
             )
-            return _validated_mapping(response, operation="events.import")
-        except (SafeGoogleError, TestWriteClientError):
+            if _is_response_mapping(response):
+                return response
+        except TestWriteClientError:
             raise
         except Exception as exc:
             raise safe_google_error_from_exception(
@@ -307,6 +321,7 @@ class GoogleTestCalendarWriteClient:
                 attempt=1,
                 operation="events.import",
             ) from None
+        raise _InvalidMutationResponse("events.import")
 
     def patch_event(
         self,
@@ -341,8 +356,9 @@ class GoogleTestCalendarWriteClient:
                 )
             headers["If-Match"] = etag
             response = request.execute(num_retries=0)
-            return _validated_mapping(response, operation="events.patch")
-        except (SafeGoogleError, TestWriteClientError):
+            if _is_response_mapping(response):
+                return response
+        except TestWriteClientError:
             raise
         except Exception as exc:
             raise safe_google_error_from_exception(
@@ -350,6 +366,7 @@ class GoogleTestCalendarWriteClient:
                 attempt=1,
                 operation="events.patch",
             ) from None
+        raise _InvalidMutationResponse("events.patch")
 
 
 def build_test_calendar_write_client(

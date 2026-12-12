@@ -15,7 +15,7 @@ from phase5a1_helpers import prewrite_page
 from phase5a_helpers import SYNTHETIC_ETAG, SYNTHETIC_EVENT_ID, make_test_target_config
 from phase5c0_helpers import build_bootstrap_bundle
 from phase5d0_helpers import build_single_update_bundle
-from test_google_test_write_client_phase5a import _Service
+from test_google_test_write_client_phase5a import _import_body, _Service
 
 from tridentine_calendar_google_sync.apply_policy import PRODUCTION_TARGET_REFERENCE
 from tridentine_calendar_google_sync.google_errors import SafeGoogleError
@@ -433,7 +433,7 @@ def _recovery_observation(
 
 
 def _assert_recovery_result(
-    tmp_path: Path, result: ExecutionResult, client: _Client, *, recovered: bool
+    tmp_path: Path, result: ExecutionResult, *, api_calls: int, recovered: bool
 ) -> None:
     assert result.state is (ExecutionState.SUCCEEDED if recovered else ExecutionState.UNCERTAIN)
     assert (
@@ -464,13 +464,7 @@ def _assert_recovery_result(
         ("mutation", "uncertain", code),
         ("uncertain_check", "recovered" if recovered else "uncertain", None if recovered else code),
     ]
-    # _prepare counts one preflight snapshot read before these recorded client calls.
-    assert (
-        result.api_call_count
-        == journal.api_call_count
-        == report["api_call_count"]
-        == len(client.calls) + 1
-    )
+    assert result.api_call_count == journal.api_call_count == report["api_call_count"] == api_calls
     assert result.read_retry_count == journal.read_retry_count == report["read_retry_count"] == 0
     assert (
         result.mutation_attempt_count
@@ -521,7 +515,10 @@ def test_import_response_loss_recovers_only_by_exact_uid_lookup(
 
     assert [name for name, _values in client.calls] == ["import", "list"]
     assert client.calls[-1][1] == {"ical_uid": desired.ical_uid, "page_token": None}
-    _assert_recovery_result(tmp_path, result, client, recovered=field is None)
+    # _prepare simulates one preflight read outside the client's history.
+    _assert_recovery_result(
+        tmp_path, result, api_calls=len(client.calls) + 1, recovered=field is None
+    )
 
 
 @pytest.mark.parametrize("mode", ("missing", "duplicate", "mismatch"))
@@ -750,7 +747,9 @@ def test_patch_response_loss_recovers_by_read_without_second_patch(
     assert client.calls[1][1]["etag"] == spec.operation.expected_etag
     if field is None:
         assert desired["etag"] != spec.operation.expected_etag
-    _assert_recovery_result(tmp_path, result, client, recovered=field is None)
+    _assert_recovery_result(
+        tmp_path, result, api_calls=len(client.calls) + 1, recovered=field is None
+    )
 
 
 def test_patch_response_loss_mismatch_stops_without_second_patch_or_rollback(
@@ -862,6 +861,170 @@ def _budget_inputs(tmp_path: Path, *, update: bool):
             prewrite_snapshot=bundle.prewrite_snapshot,
         )
     return spec, bundle.target, bindings, challenge, snapshot_items, desired
+
+
+def _script_service(
+    service: _Service, monkeypatch: pytest.MonkeyPatch, replies: list[object]
+) -> list[tuple[str, int]]:
+    """Record executions independently of the service's request construction log."""
+    events = service.events()
+    make_request = events._request
+    executions: list[tuple[str, int]] = []
+    responses = iter(replies)
+
+    def request(method: str, parameters: dict[str, object]) -> Any:
+        pending = make_request(method, parameters)
+
+        def execute(*, num_retries: int) -> object:
+            executions.append((method, num_retries))
+            response = next(responses)
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        monkeypatch.setattr(pending, "execute", execute)
+        return pending
+
+    monkeypatch.setattr(events, "_request", request)
+    return executions
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["add", "patch"])
+@pytest.mark.parametrize("bad_key", [False, True], ids=["nonmapping", "nonstring-key"])
+@pytest.mark.parametrize("complete", [False, True], ids=["insufficient", "verified"])
+def test_invalid_mutation_response_uses_existing_recovery_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: bool, bad_key: bool, complete: bool
+) -> None:
+    spec, target, bindings, challenge, items, desired = _budget_inputs(tmp_path, update=update)
+    if not complete:
+        del desired["etag" if update else "id"]
+    marker = "SYNTHETIC_RESPONSE_MARKER"
+    malformed = {marker.encode(): marker} if bad_key else [marker]
+    preflight = prewrite_page(items, summary=target.expected_summary)
+    recovery = desired if update else prewrite_page([desired], summary=target.expected_summary)
+    service = _Service()
+    executions = _script_service(service, monkeypatch, [preflight, *items, malformed, recovery])
+    result = run_test_calendar_write(
+        spec,
+        target,
+        GoogleTestCalendarWriteClient(service, target_config=target),
+        challenge,
+        **bindings,
+    )
+
+    calls = service.events().calls
+    expected = ["list", "get", "patch", "get"] if update else ["list", "import", "list"]
+    assert [name for name, _ in calls] == expected
+    assert executions == [(name, 0) for name in expected]
+    if update:
+        assert calls[-1][1]["eventId"] == spec.operation.google_event_id
+    else:
+        assert calls[-1][1]["iCalUID"] == spec.operation.desired_state.ical_uid
+    _assert_recovery_result(tmp_path, result, api_calls=len(executions), recovered=complete)
+    for name in ("journal.json", "report.json"):
+        assert marker not in (tmp_path / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["add", "patch"])
+@pytest.mark.parametrize("replay", [False, True], ids=["plain-error", "previous-shape-error"])
+def test_invalid_response_raised_by_execute_is_not_a_returned_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: bool, replay: bool
+) -> None:
+    spec, target, bindings, challenge, items, _ = _budget_inputs(tmp_path, update=update)
+    operation = "events.patch" if update else "events.import"
+    if replay:
+        # An error raised by execute is not evidence of a return on this request.
+        prior = _Service()
+        prior.events().responses["patch" if update else "import"] = {
+            b"PRIVATE_KEY_MARKER": "PRIVATE_BODY_MARKER"
+        }
+        client = GoogleTestCalendarWriteClient(prior, target_config=target)
+        with pytest.raises(SafeGoogleError) as caught:
+            if update:
+                client.patch_event(
+                    event_id=spec.operation.google_event_id,
+                    etag=spec.operation.expected_etag,
+                    body={"description": "synthetic"},
+                )
+            else:
+                client.import_event(body=_import_body())
+        failure = caught.value
+        assert failure.reason == "invalid_response" and failure.retryable is False
+        assert failure.operation == operation
+        assert "PRIVATE_" not in str(failure) + repr(failure)
+    else:
+        failure = SafeGoogleError(
+            status=None, reason="invalid_response", retryable=False, attempt=1, operation=operation
+        )
+    service = _Service()
+    preflight = prewrite_page(items, summary=target.expected_summary)
+    executions = _script_service(service, monkeypatch, [preflight, *items, failure])
+    result = run_test_calendar_write(
+        spec,
+        target,
+        GoogleTestCalendarWriteClient(service, target_config=target),
+        challenge,
+        **bindings,
+    )
+    expected = ["list", "get", "patch"] if update else ["list", "import"]
+    assert [name for name, _ in service.events().calls] == expected
+    assert executions == [(name, 0) for name in expected]
+    assert result.api_call_count == len(executions)
+    assert result.mutation_attempt_count == 1 and result.mutation_retry_count == 0
+    assert result.state is ExecutionState.FAILED
+    assert result.safe_findings == ("invalid_response",)
+    assert result.journal.entries[-1].phase.value == "mutation"
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["list", "get"])
+def test_invalid_preflight_read_response_never_starts_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: bool
+) -> None:
+    spec, target, bindings, challenge, items, _ = _budget_inputs(tmp_path, update=update)
+    service = _Service()
+    replies = [prewrite_page(items, summary=target.expected_summary), []] if update else [{1: 2}]
+    executions = _script_service(service, monkeypatch, replies)
+    result = run_test_calendar_write(
+        spec,
+        target,
+        GoogleTestCalendarWriteClient(service, target_config=target),
+        challenge,
+        **bindings,
+    )
+    assert executions == ([("list", 0), ("get", 0)] if update else [("list", 0)])
+    assert result.state is ExecutionState.FAILED
+    assert result.safe_findings == ("invalid_response",)
+    assert result.journal.entries[-1].phase.value == "preflight"
+    assert result.mutation_attempt_count == result.mutation_retry_count == 0
+
+
+def test_invalid_import_response_with_duplicate_uid_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, target, bindings, challenge, _, desired = _budget_inputs(tmp_path, update=False)
+    service = _Service()
+    matches = [desired, {**desired, "id": "synthetic-other"}]
+    executions = _script_service(
+        service,
+        monkeypatch,
+        [
+            prewrite_page(summary=target.expected_summary),
+            None,
+            prewrite_page(matches, summary=target.expected_summary),
+        ],
+    )
+    result = run_test_calendar_write(
+        spec,
+        target,
+        GoogleTestCalendarWriteClient(service, target_config=target),
+        challenge,
+        **bindings,
+    )
+    assert executions == [("list", 0), ("import", 0), ("list", 0)]
+    assert result.state is ExecutionState.FAILED
+    assert result.safe_findings == ("duplicate_identity",)
+    assert result.mutation_attempt_count == 1 and result.mutation_retry_count == 0
+    assert result.journal.entries[-1].phase.value == "uncertain_check"
 
 
 def _write_schema(kind: str, version: int) -> Draft202012Validator:
