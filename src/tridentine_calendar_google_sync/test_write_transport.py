@@ -29,6 +29,7 @@ from tridentine_calendar_google_sync.google_sanitize import sanitize_fetched_pag
 from tridentine_calendar_google_sync.google_test_write_client import (
     TestCalendarWriteClient,
     TestWriteClientError,
+    _InvalidMutationResponse,
 )
 from tridentine_calendar_google_sync.models import (
     AcceptedSourceProfile,
@@ -1067,6 +1068,9 @@ def run_test_calendar_write(
     response: Mapping[str, object] | None = None
     try:
         response = dispatch()
+    except _InvalidMutationResponse as exc:
+        # Normalization would discard the evidence that execute returned.
+        mutation_error = exc
     except TestWriteClientError as exc:
         # The adapter rejected the local request before sending it (e.g. it
         # could not set If-Match). Finish preflight with only the reads made.
@@ -1089,15 +1093,10 @@ def run_test_calendar_write(
     counters.api_calls += 1
     counters.mutation_attempts += 1
     if mutation_error is not None:
-        if mutation_error.reason == "etag_conflict":
-            return _failed_result(
-                run_spec,
-                journal,
-                counters,
-                mutation_error,
-                phase=TestWriteJournalPhase.MUTATION,
-            )
-        if not mutation_error.retryable:
+        if mutation_error.reason == "etag_conflict" or (
+            not mutation_error.retryable
+            and not isinstance(mutation_error, _InvalidMutationResponse)
+        ):
             return _failed_result(
                 run_spec,
                 journal,
