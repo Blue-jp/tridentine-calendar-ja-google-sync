@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 from datetime import date as Date
+from types import CodeType
 from typing import Any, Protocol, TypeGuard, cast
 
 from tridentine_calendar_google_sync.google_errors import (
@@ -77,13 +78,90 @@ class TestCalendarWriteClient(Protocol):
         """Execute one Test-only events.patch mutation with exact If-Match."""
 
 
-class _InvalidMutationResponse(SafeGoogleError):
-    """The mutation's execute call returned a value that failed the shape check."""
+class _UnusableMutationResponse(SafeGoogleError):
+    """This mutation received a response that requires read-only reconciliation."""
 
     def __init__(self, operation: str) -> None:
         super().__init__(
             status=None, reason="invalid_response", retryable=False, attempt=1, operation=operation
         )
+
+
+class _InvalidMutationResponse(_UnusableMutationResponse):
+    """The mutation's execute call returned a value that failed the shape check."""
+
+
+class _MutationResponseDecodeError(_UnusableMutationResponse):
+    """The SDK failed to decode this mutation's successful HTTP response body."""
+
+
+def _sdk_json_decoder(request: Any) -> CodeType | None:
+    """Recognize the SDK's standard JSON response path without eager Google imports."""
+    try:
+        from googleapiclient.http import HttpRequest  # type: ignore[import-untyped]
+        from googleapiclient.model import JsonModel  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+
+    if type(request) is not HttpRequest:
+        return None
+    process = getattr(request, "postproc", None)
+    decoder = getattr(JsonModel.deserialize, "__code__", None)
+    if (
+        getattr(process, "__func__", None) is JsonModel.response
+        and type(getattr(process, "__self__", None)) is JsonModel
+        and isinstance(decoder, CodeType)
+    ):
+        return decoder
+    return None
+
+
+def _execute_mutation(request: Any) -> tuple[object, bool]:
+    """Return the SDK value and whether this request's successful body failed UTF-8 decoding."""
+    decoder = _sdk_json_decoder(request)
+    observed: UnicodeDecodeError | None = None
+
+    # SDK callbacks also run for HTTP errors. Bind the evidence to the original
+    # JSON processor, its actual failing function, and the exception leaving execute.
+    def process_response(response: Any, content: bytes) -> object:
+        nonlocal observed
+        try:
+            return process(response, content)
+        except UnicodeDecodeError as exc:
+            # A re-raised exception retains its old traceback. Require the direct
+            # response -> deserialize call for this invocation, with no older tail.
+            trace = exc.__traceback__
+            caller = trace.tb_next if trace is not None else None
+            origin = caller.tb_next if caller is not None else None
+            if (
+                200 <= response.status < 300
+                and response.status != 204
+                and type(content) is bytes
+                and exc.encoding == "utf-8"
+                and exc.object == content
+                and caller is not None
+                and caller.tb_frame.f_code is process.__func__.__code__
+                and origin is not None
+                and origin.tb_frame.f_code is decoder
+                and origin.tb_next is None
+            ):
+                observed = exc
+            raise
+
+    if decoder is not None:
+        process = request.postproc
+    try:
+        if decoder is not None:
+            request.postproc = process_response
+        return request.execute(num_retries=0), False
+    except UnicodeDecodeError as exc:
+        if exc is not observed:
+            raise
+        return None, True
+    finally:
+        observed = None
+        if decoder is not None:
+            request.postproc = process
 
 
 def _is_response_mapping(response: object) -> TypeGuard[Mapping[str, object]]:
@@ -302,15 +380,12 @@ class GoogleTestCalendarWriteClient:
         validate_import_body(body)
         try:
             service = cast(Any, self.__service)
-            response = (
-                service.events()
-                .import_(
-                    calendarId=calendar_id,
-                    body=dict(body),
-                    fields=TEST_WRITE_EVENT_FIELDS,
-                )
-                .execute(num_retries=0)
+            request = service.events().import_(
+                calendarId=calendar_id,
+                body=dict(body),
+                fields=TEST_WRITE_EVENT_FIELDS,
             )
+            response, decode_failed = _execute_mutation(request)
             if _is_response_mapping(response):
                 return response
         except TestWriteClientError:
@@ -321,6 +396,8 @@ class GoogleTestCalendarWriteClient:
                 attempt=1,
                 operation="events.import",
             ) from None
+        if decode_failed:
+            raise _MutationResponseDecodeError("events.import")
         raise _InvalidMutationResponse("events.import")
 
     def patch_event(
@@ -355,7 +432,7 @@ class GoogleTestCalendarWriteClient:
                     "Conditional Test patch could not be constructed",
                 )
             headers["If-Match"] = etag
-            response = request.execute(num_retries=0)
+            response, decode_failed = _execute_mutation(request)
             if _is_response_mapping(response):
                 return response
         except TestWriteClientError:
@@ -366,6 +443,8 @@ class GoogleTestCalendarWriteClient:
                 attempt=1,
                 operation="events.patch",
             ) from None
+        if decode_failed:
+            raise _MutationResponseDecodeError("events.patch")
         raise _InvalidMutationResponse("events.patch")
 
 
