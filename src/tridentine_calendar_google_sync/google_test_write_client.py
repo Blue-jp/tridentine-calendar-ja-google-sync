@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from datetime import date as Date
+from functools import partial
+from http.client import BadStatusLine, HTTPException, ResponseNotReady
 from types import CodeType
 from typing import Any, Protocol, TypeGuard, cast
 
@@ -79,11 +82,11 @@ class TestCalendarWriteClient(Protocol):
 
 
 class _UnusableMutationResponse(SafeGoogleError):
-    """This mutation received a response that requires read-only reconciliation."""
+    """This mutation requires read-only reconciliation without another dispatch."""
 
-    def __init__(self, operation: str) -> None:
+    def __init__(self, operation: str, *, reason: str = "invalid_response") -> None:
         super().__init__(
-            status=None, reason="invalid_response", retryable=False, attempt=1, operation=operation
+            status=None, reason=reason, retryable=False, attempt=1, operation=operation
         )
 
 
@@ -95,10 +98,114 @@ class _MutationResponseDecodeError(_UnusableMutationResponse):
     """The SDK failed to decode this mutation's successful HTTP response body."""
 
 
+class _MutationDeliveryUnknown(_UnusableMutationResponse):
+    """This request started sending, but sending or response acquisition failed."""
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(operation, reason="transport_error")
+
+
+class _InterruptedSend(Exception):
+    """Escape httplib2's retry handlers without exposing the original error."""
+
+
+@contextmanager
+def _mutation_http(request: Any, method: str) -> Iterator[Any]:
+    """Own one Calendar transport. The shared read and refresh transport stays intact."""
+    started = False
+    claimed = False
+    owned = None
+    try:
+        import google_auth_httplib2  # type: ignore[import-untyped]
+        import httplib2  # type: ignore[import-untyped]
+        from googleapiclient.http import HttpRequest  # type: ignore[import-untyped]
+
+        shared = request.http
+        if (
+            type(request) is not HttpRequest
+            or getattr(request.execute, "__func__", None) is not HttpRequest.execute
+            or request.resumable is not None
+            or request.method != method
+            or not request.uri.startswith("https://")
+            or type(shared) is not google_auth_httplib2.AuthorizedHttp
+            or type(shared.http) is not httplib2.Http
+            or shared.http.disable_ssl_certificate_validation
+        ):
+            raise ValueError("Unsupported Test mutation transport")
+
+        # The latch belongs to the operation, even if a different connection is
+        # constructed. Multiple send() calls can belong to one HTTP request.
+        lost = _InterruptedSend()
+
+        class Connection(httplib2.HTTPSConnectionWithTimeout):  # type: ignore[misc]
+            def request(self, verb: str, *args: Any, **kwargs: Any) -> None:
+                nonlocal claimed
+                if claimed or verb != method:
+                    raise lost
+                claimed = True
+                try:
+                    super().request(verb, *args, **kwargs)
+                except (OSError, HTTPException):
+                    raise lost from None
+
+            def send(self, data: Any) -> None:
+                nonlocal started
+                started = True
+                super().send(data)
+
+            def getresponse(self) -> Any:
+                try:
+                    return super().getresponse()
+                except (BadStatusLine, ResponseNotReady, ConnectionError, TimeoutError):
+                    # Includes RemoteDisconnected. Stop before httplib2 reconnects.
+                    raise lost from None
+
+        source = shared.http
+        owned = httplib2.Http(
+            timeout=source.timeout,
+            proxy_info=source.proxy_info,
+            ca_certs=source.ca_certs,
+            tls_minimum_version=source.tls_minimum_version,
+            tls_maximum_version=source.tls_maximum_version,
+        )
+        owned.limit_kwargs = source.limit_kwargs.copy()
+        owned.certificates.credentials = source.certificates.credentials.copy()
+        owned.follow_redirects = False
+        # No cache, HTTP challenge credentials or reusable connections are inherited.
+        authorized = google_auth_httplib2.AuthorizedHttp(
+            shared.credentials, http=owned, max_refresh_attempts=0
+        )
+        # before_request can still refresh via the original auth request, even
+        # when the refresh itself uses POST. Only the Calendar call is guarded.
+        authorized._request = shared._request
+        authorized.request = partial(authorized.request, connection_type=Connection)
+        operation = "events.import" if method == "POST" else "events.patch"
+        try:
+            yield authorized
+        except _MutationDeliveryUnknown as exc:
+            # A marker re-raised by a callback belongs to a different execution.
+            raise safe_google_error_from_exception(exc, attempt=1, operation=operation) from None
+        except _InterruptedSend as exc:
+            if exc is not lost or not started:
+                raise
+            raise _MutationDeliveryUnknown(operation) from None
+    except Exception:
+        if started:
+            raise
+        raise TestWriteClientError(
+            "test_write_guard_failed", "Test mutation could not be sent safely"
+        ) from None
+    finally:
+        if owned is not None:
+            # A close error cannot change the provider outcome or mask an interrupt.
+            with suppress(OSError):
+                owned.close()
+
+
 def _sdk_json_decoder(request: Any) -> CodeType | None:
     """Recognize the SDK's standard JSON response path without eager Google imports."""
     try:
-        from googleapiclient.http import HttpRequest  # type: ignore[import-untyped]
+        from googleapiclient.http import HttpRequest
         from googleapiclient.model import JsonModel  # type: ignore[import-untyped]
     except ImportError:
         return None
@@ -116,7 +223,7 @@ def _sdk_json_decoder(request: Any) -> CodeType | None:
     return None
 
 
-def _execute_mutation(request: Any) -> tuple[object, bool]:
+def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
     """Return the SDK value and whether this request's successful body failed UTF-8 decoding."""
     decoder = _sdk_json_decoder(request)
     observed: UnicodeDecodeError | None = None
@@ -153,7 +260,8 @@ def _execute_mutation(request: Any) -> tuple[object, bool]:
     try:
         if decoder is not None:
             request.postproc = process_response
-        return request.execute(num_retries=0), False
+        with _mutation_http(request, method) as http:
+            return request.execute(http=http, num_retries=0), False
     except UnicodeDecodeError as exc:
         if exc is not observed:
             raise
@@ -162,6 +270,21 @@ def _execute_mutation(request: Any) -> tuple[object, bool]:
         observed = None
         if decoder is not None:
             request.postproc = process
+
+
+def _send_mutation(request: Any, method: str) -> Mapping[str, object]:
+    operation = "events.import" if method == "POST" else "events.patch"
+    try:
+        response, decode_failed = _execute_mutation(request, method)
+        if _is_response_mapping(response):
+            return response
+    except (TestWriteClientError, _MutationDeliveryUnknown):
+        raise
+    except Exception as exc:
+        raise safe_google_error_from_exception(exc, attempt=1, operation=operation) from None
+    if decode_failed:
+        raise _MutationResponseDecodeError(operation)
+    raise _InvalidMutationResponse(operation)
 
 
 def _is_response_mapping(response: object) -> TypeGuard[Mapping[str, object]]:
@@ -385,20 +508,13 @@ class GoogleTestCalendarWriteClient:
                 body=dict(body),
                 fields=TEST_WRITE_EVENT_FIELDS,
             )
-            response, decode_failed = _execute_mutation(request)
-            if _is_response_mapping(response):
-                return response
         except TestWriteClientError:
             raise
-        except Exception as exc:
-            raise safe_google_error_from_exception(
-                exc,
-                attempt=1,
-                operation="events.import",
+        except Exception:
+            raise TestWriteClientError(
+                "test_write_guard_failed", "Test mutation could not be constructed"
             ) from None
-        if decode_failed:
-            raise _MutationResponseDecodeError("events.import")
-        raise _InvalidMutationResponse("events.import")
+        return _send_mutation(request, "POST")
 
     def patch_event(
         self,
@@ -432,20 +548,13 @@ class GoogleTestCalendarWriteClient:
                     "Conditional Test patch could not be constructed",
                 )
             headers["If-Match"] = etag
-            response, decode_failed = _execute_mutation(request)
-            if _is_response_mapping(response):
-                return response
         except TestWriteClientError:
             raise
-        except Exception as exc:
-            raise safe_google_error_from_exception(
-                exc,
-                attempt=1,
-                operation="events.patch",
+        except Exception:
+            raise TestWriteClientError(
+                "test_write_guard_failed", "Test mutation could not be constructed"
             ) from None
-        if decode_failed:
-            raise _MutationResponseDecodeError("events.patch")
-        raise _InvalidMutationResponse("events.patch")
+        return _send_mutation(request, "PATCH")
 
 
 def build_test_calendar_write_client(

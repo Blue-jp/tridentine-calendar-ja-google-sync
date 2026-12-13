@@ -16,6 +16,7 @@ from phase5a_helpers import SYNTHETIC_ETAG, SYNTHETIC_EVENT_ID, make_test_target
 from phase5c0_helpers import build_bootstrap_bundle
 from phase5d0_helpers import build_single_update_bundle
 from test_google_test_write_client_phase5a import _import_body, _Service
+from test_google_test_write_client_phase5a import synthetic_mutation_http as synthetic_mutation_http
 
 from tridentine_calendar_google_sync.apply_policy import PRODUCTION_TARGET_REFERENCE
 from tridentine_calendar_google_sync.google_errors import SafeGoogleError
@@ -886,7 +887,8 @@ def _script_service(
     def request(method: str, parameters: dict[str, object]) -> Any:
         pending = make_request(method, parameters)
 
-        def execute(*, num_retries: int) -> object:
+        def execute(*, num_retries: int, http=None) -> object:
+            assert http is (events if method in {"import", "patch"} else None)
             executions.append((method, num_retries))
             response = next(responses)
             if isinstance(response, BaseException):
@@ -903,6 +905,7 @@ def _script_service(
 @pytest.mark.parametrize("update", [False, True], ids=["add", "patch"])
 @pytest.mark.parametrize("bad_key", [False, True], ids=["nonmapping", "nonstring-key"])
 @pytest.mark.parametrize("complete", [False, True], ids=["insufficient", "verified"])
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_invalid_mutation_response_uses_existing_recovery_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: bool, bad_key: bool, complete: bool
 ) -> None:
@@ -938,6 +941,7 @@ def test_invalid_mutation_response_uses_existing_recovery_read(
 
 @pytest.mark.parametrize("update", [False, True], ids=["add", "patch"])
 @pytest.mark.parametrize("replay", [False, True], ids=["plain-error", "previous-shape-error"])
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_invalid_response_raised_by_execute_is_not_a_returned_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: bool, replay: bool
 ) -> None:
@@ -1009,6 +1013,7 @@ def test_invalid_preflight_read_response_never_starts_recovery(
     assert result.mutation_attempt_count == result.mutation_retry_count == 0
 
 
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_invalid_import_response_with_duplicate_uid_still_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

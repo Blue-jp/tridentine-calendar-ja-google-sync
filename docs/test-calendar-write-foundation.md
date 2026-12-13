@@ -129,20 +129,47 @@ Update uses `events.patch` with only changed source-managed fields. Date changes
 
 ## Retry, uncertain outcomes, and verification
 
-Read-only list/get calls may use the existing bounded read retry policy. Import and patch have a maximum of one mutation attempt and zero mutation retries.
+The runner counts logical API calls. It allows at most ten and requires two
+remaining slots before a mutation, one for the mutation and one for the first
+verification read. It dispatches at most one import or patch with
+`num_retries=0`. The adapter gives that execution a separate HTTPS transport.
+The first Calendar mutation request consumes the transport's single attempt,
+even if only part of the request is sent. The adapter prevents another send
+on reconnection, HTTP authentication challenge, or redirect. It closes only
+the transport it owns. If it cannot install these controls, it stops before
+sending the mutation.
+
+Credentials can still refresh before sending, through the original authentication
+transport. A completed HTTP 401 on the mutation now ends the run as unauthorized.
+Previously the authentication transport could refresh and repeat the mutation.
+
+Read-only list/get calls keep their bounded retry policy and normal authentication
+behavior. A read can also be retried inside the HTTP or authentication library.
+Those internal requests do not increment the runner's API or read retry counters.
+For example, a retry inside the final GET can produce eleven Calendar HTTP
+requests with ten logical API calls. Authentication requests are separate.
+These counters cannot establish how many changes the remote service applied.
+
+When updating google-api-python-client, google-auth-httplib2, httplib2, google-auth
+or Python, recheck the SDK transport override, pre-send refresh, connection and
+response handling, and the wire-level regression tests.
 
 For import and patch, the v1 journal records `MUTATION/UNCERTAIN` and the runner
-uses the same recovery reads as for a lost response in either of these cases.
+uses the same recovery reads as for a lost response in the following cases.
 
+- A send that has started fails with a transport error, or the connection loses
+  the response while acquiring the status and headers. This includes
+  `RemoteDisconnected`, `BadStatusLine` and `ResponseNotReady`. Reconciliation
+  starts without reconnecting to send the mutation again.
 - `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string key.
 - The SDK receives an HTTP 2xx response for this request and its JSON deserializer
   raises `UnicodeDecodeError` while decoding that response body as UTF-8.
   The SDK skips body decoding for HTTP 204.
 
 A response callback alone cannot establish success. A decode exception without
-that request-specific evidence, other exceptions from `execute`, and HTTP refusals
-keep their existing classifications. A string-keyed import response with no
-usable event ID follows the acknowledged-import v2 stop below.
+that request-specific evidence, incomplete reads of the response body, decompression
+failures, and HTTP refusals keep their existing classifications. A string-keyed
+import response with no usable event ID follows the acknowledged-import v2 stop below.
 
 For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
 
