@@ -433,15 +433,22 @@ def _recovery_observation(
 
 
 def _assert_recovery_result(
-    tmp_path: Path, result: ExecutionResult, *, api_calls: int, recovered: bool
+    tmp_path: Path,
+    result: ExecutionResult,
+    *,
+    api_calls: int,
+    recovered: bool,
+    duplicate: bool = False,
 ) -> None:
-    assert result.state is (ExecutionState.SUCCEEDED if recovered else ExecutionState.UNCERTAIN)
+    stopped_state = ExecutionState.FAILED if duplicate else ExecutionState.UNCERTAIN
+    assert result.state is (ExecutionState.SUCCEEDED if recovered else stopped_state)
     assert (
         result.success is result.read_back_verified is result.recovered_after_uncertain is recovered
     )
     assert result.stopped is (not recovered)
     code = "write_outcome_uncertain"
-    assert result.safe_findings == (() if recovered else (code,))
+    reason = "duplicate_identity" if duplicate else code
+    assert result.safe_findings == (() if recovered else (reason,))
     verify_test_write_execution_result(result)
     rendered = render_test_write_json_report(result)
     journal_path = write_test_write_journal(result.journal, tmp_path / "journal.json")
@@ -452,7 +459,7 @@ def _assert_recovery_result(
     verify_test_write_json_report(report, journal)
     assert journal == result.journal
     assert journal.schema_version == result.schema_version == report["schema_version"] == "1.0"
-    assert journal.state.value == ("completed" if recovered else "uncertain")
+    assert journal.state.value == ("completed" if recovered else stopped_state.value)
     assert report["state"] == result.state.value
     assert report["success"] is result.success
     assert report["stopped"] is result.stopped
@@ -462,7 +469,11 @@ def _assert_recovery_result(
     assert [(x.phase.value, x.status.value, x.safe_error_code) for x in journal.entries] == [
         ("preflight", "succeeded", None),
         ("mutation", "uncertain", code),
-        ("uncertain_check", "recovered" if recovered else "uncertain", None if recovered else code),
+        (
+            "uncertain_check",
+            "recovered" if recovered else stopped_state.value,
+            None if recovered else reason,
+        ),
     ]
     assert result.api_call_count == journal.api_call_count == report["api_call_count"] == api_calls
     assert result.read_retry_count == journal.read_retry_count == report["read_retry_count"] == 0

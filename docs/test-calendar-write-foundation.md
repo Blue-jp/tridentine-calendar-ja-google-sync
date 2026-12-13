@@ -131,15 +131,22 @@ Update uses `events.patch` with only changed source-managed fields. Date changes
 
 Read-only list/get calls may use the existing bounded read retry policy. Import and patch have a maximum of one mutation attempt and zero mutation retries.
 
-The same recovery reads used for a lost response also apply when an import or patch
-call to `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string
-key. The v1 journal records `MUTATION/UNCERTAIN` before reconciliation. An exception
-raised by `execute` follows the existing error classification. A string-keyed import
-response with no usable event ID follows the acknowledged-import v2 stop below.
+For import and patch, the v1 journal records `MUTATION/UNCERTAIN` and the runner
+uses the same recovery reads as for a lost response in either of these cases.
 
-After a lost import response, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
+- `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string key.
+- The SDK receives an HTTP 2xx response for this request and its JSON deserializer
+  raises `UnicodeDecodeError` while decoding that response body as UTF-8.
+  The SDK skips body decoding for HTTP 204.
 
-After a lost patch response, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. HTTP 412 on the mutation is an ETag conflict.
+A response callback alone cannot establish success. A decode exception without
+that request-specific evidence, other exceptions from `execute`, and HTTP refusals
+keep their existing classifications. A string-keyed import response with no
+usable event ID follows the acknowledged-import v2 stop below.
+
+For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
+
+For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. HTTP 412 on the mutation is an ETag conflict.
 
 Every successful mutation requires post-write read-back. A mismatch stops the run. The tool performs no automatic delete, rollback, reapply, or batch operation.
 
