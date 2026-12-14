@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 from collections import Counter
@@ -12,6 +13,7 @@ import pytest
 from phase5a1_helpers import prewrite_page
 from test_test_write_transport_phase5a import _budget_inputs
 
+from tridentine_calendar_google_sync.google_errors import SafeGoogleError
 from tridentine_calendar_google_sync.google_optional import load_google_optional_bindings
 from tridentine_calendar_google_sync.google_test_write_client import (
     GoogleTestCalendarWriteClient,
@@ -81,7 +83,7 @@ class _Socket:
         if self.connection.host == _AUTH_HOST:
             assert method == "POST"
             self.wire.auth += 1
-            return io.BytesIO(_reply())
+            return io.BytesIO(_reply(self.wire.auth_status))
         if method == "GET":
             self.wire.reads += 1
             return io.BytesIO(self.wire.read(path))
@@ -108,6 +110,11 @@ class _Wire:
         self.started = self.completed = self.partial = self.auth = self.reads = 0
         self.refreshes = self.reconnects = self.final_get = 0
         self.counts = Counter()
+        self.auth_status = 200
+        self.callback = None
+        self.classified = []
+        self.sdk_errors = []
+        self.last_error = None
         self.mutation_sockets = []
         self.requests = []
         self.order = []
@@ -272,7 +279,9 @@ def _setup(tmp_path, monkeypatch, update, case):
 
         def refresh(self, request):
             wire.refreshes += 1
-            request("https://auth.invalid/refresh", method="POST", body=b"synthetic")
+            response = request("https://auth.invalid/refresh", method="POST", body=b"synthetic")
+            if response.status >= 400:
+                raise ValueError(_PRIVATE)
             if wire.case == "refresh-failed":
                 raise TimeoutError(_PRIVATE)
 
@@ -290,13 +299,23 @@ def _setup(tmp_path, monkeypatch, update, case):
 
     def count_dispatch(client, **kwargs):
         wire.counts["dispatch"] += 1
-        return dispatch(client, **kwargs)
+        try:
+            return dispatch(client, **kwargs)
+        except SafeGoogleError as exc:
+            wire.last_error = exc
+            wire.classified.append(
+                (exc.status, exc.reason, exc.retryable, exc.attempt, exc.operation)
+            )
+            assert _PRIVATE not in str(exc) + repr(exc)
+            raise
 
     def count_created(req, *args, **kw):
         create(req, *args, **kw)
         wire.requests.append((req, req.postproc))
         if req.method == wire.method:
             wire.counts["create"] += 1
+            if wire.callback is not None:
+                req.add_response_callback(wire.callback)
             if wire.case == "unsafe":
                 req.http = object()
             if wire.case == "build-failed":
@@ -320,7 +339,11 @@ def _setup(tmp_path, monkeypatch, update, case):
 
             with monkeypatch.context() as scope:
                 scope.setattr(http, "request", count_transport)
-                return execute(req, *args, **kw)
+                try:
+                    return execute(req, *args, **kw)
+                except Exception as exc:
+                    wire.sdk_errors.append(type(exc).__name__)
+                    raise
         return execute(req, *args, **kw)
 
     def count_http(conn, method, *args, **kw):
@@ -500,8 +523,347 @@ def test_interrupt_then_independent_request(tmp_path, monkeypatch, update):
     assert wire.completed == 2 and wire.final_get == 1
 
 
+def _google_error(status, reason, *, challenge=None, **overrides):
+    error = {"code": status, "message": _PRIVATE, "errors": [{"reason": reason}]}
+    error.update(overrides)
+    if challenge is None:
+        challenge = 'Bearer realm="synthetic"' if status == 401 else ""
+    headers = f"WWW-Authenticate: {challenge}\r\n" if challenge else ""
+    return _reply(status, {"error": error}, headers)
+
+
+def _assert_refusal(tmp_path, wire, status):
+    result = wire.execute()
+    wire.check(result)
+    patch = wire.method == "PATCH"
+    operation = "events.patch" if patch else "events.import"
+    reason = "unauthorized" if status == 401 else "etag_conflict"
+    terminal = "failed" if status == 401 else "etag_conflict"
+    assert result.state.value == terminal, (
+        result.state.value,
+        result.journal.state.value,
+        result.read_back_verified,
+        result.recovered_after_uncertain,
+        wire.final_get,
+        wire.sdk_errors,
+    )
+    assert wire.classified == [(status, reason, False, 1, operation)], wire.sdk_errors
+    assert type(wire.last_error) is SafeGoogleError
+    assert wire.last_error.__context__ is wire.last_error.__cause__ is None
+    assert wire.final_get == 0
+    assert wire.reads == wire.pages + int(patch)
+    assert result.api_call_count == wire.reads + 1
+    assert not result.success and result.stopped
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    assert result.safe_findings == (reason,)
+    assert result.schema_version == "1.0"
+    assert result.journal.state.value == terminal
+    assert [
+        (x.phase.value, x.status.value, x.safe_error_code, x.api_call_count)
+        for x in result.journal.entries
+    ] == [
+        ("preflight", "succeeded", None, wire.reads),
+        ("mutation", "failed", reason, wire.reads + 1),
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
 @pytest.mark.parametrize(
-    "case", ["normal", "401-ok", "eof-ok", "insufficient", "lookup-failed", "no-id"]
+    "reason",
+    [
+        "backendError",
+        "internalError",
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+    ],
+)
+def test_explicit_refusal_prevents_false_recovery(tmp_path, monkeypatch, update, status, reason):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    # The rejected write changes nothing. A different writer has independently
+    # reached the desired state, visible only if the runner tries to reconcile.
+    wire.desired["etag"] = "synthetic-independent-version"
+    if not update:
+        wire.desired["id"] = "synthetic-other-writer"
+    wire.mutate = lambda: _google_error(status, reason)
+    _assert_refusal(tmp_path, wire, status)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "matching",
+        "quota",
+        "message",
+        "details",
+        "content",
+        "wrong-code",
+        "object",
+        "array",
+        "integer",
+        "invalid-json",
+        "invalid-utf8",
+        "compressed",
+    ],
+)
+def test_refusal_body_cannot_change_status(tmp_path, monkeypatch, update, status, variant):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    matching = "authError" if status == 401 else "conditionNotMet"
+    if variant == "compressed":
+        body = json.dumps(
+            {"error": {"code": status, "message": _PRIVATE, "errors": [{"reason": "backendError"}]}}
+        ).encode()
+        reply = _reply(status, headers="Content-Encoding: gzip\r\n", data=gzip.compress(body))
+    elif variant in ("invalid-json", "invalid-utf8"):
+        reply = _reply(status, data=b"\xff" if variant == "invalid-utf8" else _PRIVATE.encode())
+    else:
+        overrides = {
+            "message": {"message": "backendError"},
+            "details": {"details": [{"reason": "rateLimitExceeded"}]},
+            "content": {"details": [{"reason": "notListed"}]},
+            "wrong-code": {"code": 412 if status == 401 else 401},
+            "object": {"message": {}},
+            "array": {"message": []},
+            "integer": {"message": 1},
+        }
+        reason = {
+            "quota": "quotaExceeded",
+            "content": "backendError",
+            "wrong-code": "backendError",
+        }.get(variant, matching)
+        reply = _google_error(status, reason, **overrides.get(variant, {}))
+    wire.mutate = lambda: reply
+    _assert_refusal(tmp_path, wire, status)
+
+
+def test_401_overrides_conflict_reason(tmp_path, monkeypatch, update):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _google_error(401, "conditionNotMet")
+    _assert_refusal(tmp_path, wire, 401)
+
+
+@pytest.mark.parametrize(
+    "challenge",
+    ["", 'Bearer realm="synthetic"', "Bearer", 'Basic realm="synthetic"'],
+    ids=["absent", "realm", "bare", "basic"],
+)
+def test_refusal_challenge_cannot_hide_401(tmp_path, monkeypatch, update, challenge):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _google_error(401, "authError", challenge=challenge)
+    _assert_refusal(tmp_path, wire, 401)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("case", ["insufficient", "lookup-failed", "budget-refusal", "close-error"])
+def test_refusal_never_reconciles(tmp_path, monkeypatch, update, status, case):
+    wire = _setup(tmp_path, monkeypatch, update, case)
+    wire.mutate = lambda: _google_error(status, "backendError")
+    _assert_refusal(tmp_path, wire, status)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        pytest.param(401, "conditionNotMet", id="conditionNotMet"),
+        pytest.param(401, "backendError", id="backendError"),
+        (412, "backendError"),
+    ],
+)
+def test_import_refusal_before_duplicate_lookup(tmp_path, monkeypatch, status, reason):
+    wire = _setup(tmp_path, monkeypatch, False, "duplicate")
+    wire.mutate = lambda: _google_error(status, reason)
+    _assert_refusal(tmp_path, wire, status)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("failure", ["cut", "gzip"])
+def test_incomplete_rejection_is_not_confirmed(tmp_path, monkeypatch, update, status, failure):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    if failure == "cut":
+        wire.mutate = lambda: _reply(status, data=_PRIVATE.encode(), missing=1)
+    else:
+        wire.mutate = lambda: _reply(status, headers="Content-Encoding: gzip\r\n", data=b"\xff\xff")
+    result = wire.execute()
+    wire.check(result)
+    assert wire.sdk_errors == [
+        "IncompleteRead" if failure == "cut" else "FailedToDecompressContent"
+    ]
+    assert wire.classified[0][:3] == (None, "unknown", False)
+    assert result.state.value == "failed" and result.safe_findings == ("unknown",)
+    assert wire.final_get == 0
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "expected", "retryable"),
+    [
+        (400, "badRequest", "bad_request", False),
+        (403, "forbidden", "forbidden", False),
+        (403, "rateLimitExceeded", "rate_limited", True),
+        (403, "quotaExceeded", "quota_exceeded", False),
+        (429, "rateLimitExceeded", "rate_limited", True),
+        (500, "backendError", "backend_error", True),
+    ],
+)
+def test_other_status_classification_unchanged(
+    tmp_path, monkeypatch, update, status, reason, expected, retryable
+):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _google_error(status, reason)
+    result = wire.execute()
+    wire.check(result)
+    assert wire.classified[0][:3] == (status, expected, retryable)
+    assert wire.final_get == int(retryable)
+    assert result.success is result.recovered_after_uncertain is retryable
+    assert result.safe_findings == (() if retryable else (expected,))
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_refresh_refusal_is_preflight(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "refresh")
+    wire.auth_status = status
+    result = wire.execute()
+    assert wire.refreshes == wire.auth == 1
+    assert wire.started == wire.completed == wire.final_get == result.mutation_attempt_count == 0
+    assert result.api_call_count == wire.reads == 1 + int(update)
+    assert result.journal.entries[-1].phase.value == "preflight"
+    assert result.safe_findings == ("test_write_guard_failed",)
+    assert not wire.classified
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_preflight_read_refusal_is_not_a_mutation(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    original = wire.read
+
+    def read(path):
+        if update and wire.reads == 1:
+            return original(path)
+        return _reply(status)
+
+    wire.read = read
+    result = wire.execute()
+    assert wire.started == wire.completed == result.mutation_attempt_count == 0
+    assert wire.auth == wire.refreshes == (2 if status == 401 else 0)
+    assert result.journal.entries[-1].phase.value == "preflight"
+    assert result.safe_findings == (("unauthorized" if status == 401 else "etag_conflict"),)
+    assert not wire.classified
+    _evidence(tmp_path, result)
+
+
+def test_post_ack_get_conflict_is_read_back_failure(tmp_path, monkeypatch, update):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    original = wire.read
+    wire.read = lambda path: _reply(412) if wire.started else original(path)
+    result = wire.execute()
+    wire.check(result)
+    assert not wire.classified and wire.order[-1] == "get"
+    assert result.state.value == "failed" and result.safe_findings == ("test_write_guard_failed",)
+    assert [(e.phase.value, e.status.value) for e in result.journal.entries][-2:] == [
+        ("mutation", "succeeded"),
+        ("read_back", "failed"),
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("event", ["unrelated", "change-status"])
+def test_refusal_precedes_callback_result(tmp_path, monkeypatch, update, status, event):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _google_error(status, "backendError")
+
+    def callback(response):
+        wire.counts["callback"] += 1
+        if event == "unrelated":
+            raise TimeoutError(_PRIVATE)
+        response.status = 200
+
+    wire.callback = callback
+    _assert_refusal(tmp_path, wire, status)
+    assert wire.counts["callback"] == 1
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("next_case", ["normal", "eof-ok", "replay", "unrelated", "reason-only"])
+def test_refusal_does_not_cross_requests(tmp_path, monkeypatch, update, status, next_case):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    send = wire.mutate
+    wire.mutate = lambda: _reply(status)
+    _assert_refusal(tmp_path, wire, status)
+    prior = wire.last_error
+    wire.started = wire.completed = wire.reads = 0
+    wire.mutate = send
+    wire.case = next_case
+    callback_error = next_case in {"replay", "unrelated", "reason-only"}
+    if callback_error:
+
+        def callback(response):
+            assert response.status == 200
+            if next_case == "replay":
+                raise prior
+            if next_case == "reason-only":
+                raise SafeGoogleError(
+                    status=None,
+                    reason=prior.reason,
+                    retryable=False,
+                    attempt=1,
+                    operation=prior.operation,
+                )
+            other = ValueError(_PRIVATE)
+            other.status_code = status
+            raise other
+
+        wire.callback = callback
+    result = wire.execute()
+    assert wire.completed == wire.started == 1
+    assert wire.counts["http_request"] == 2
+    assert result.mutation_retry_count == wire.auth == 0
+    if callback_error:
+        assert wire.classified[-1][:3] == (None, "unknown", False)
+        assert wire.last_error.__context__ is wire.last_error.__cause__ is None
+        assert result.safe_findings == ("unknown",) and wire.final_get == 0
+    else:
+        assert result.success and result.read_back_verified
+        assert result.recovered_after_uncertain is (next_case == "eof-ok")
+        assert wire.final_get == 1
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_refusal_callback_interrupt_propagates(tmp_path, monkeypatch, update, interrupt):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    send = wire.mutate
+    wire.mutate = lambda: _reply(412)
+
+    def callback(_response):
+        raise interrupt()
+
+    wire.callback = callback
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert wire.completed == 1 and wire.mutation_sockets[0].closed
+    assert all(req.postproc is original for req, original in wire.requests)
+    wire.callback = None
+    wire.mutate = send
+    wire.started = wire.completed = wire.reads = 0
+    assert wire.execute().success
+    assert wire.completed == wire.final_get == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "401-ok",
+        "eof-ok",
+        "insufficient",
+        "lookup-failed",
+        "no-id",
+        "conflict-401",
+        "conflict-412",
+    ],
 )
 def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     from conftest import write_profile_directory
@@ -516,6 +878,9 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     from tridentine_calendar_google_sync import cli
 
     wire = _setup(tmp_path, monkeypatch, False, case)
+    if case.startswith("conflict-"):
+        status = int(case[-3:])
+        wire.mutate = lambda: _google_error(status, "backendError")
     bundle, spec, confirmation = bootstrap_inputs(tmp_path)
     profiles = write_profile_directory(bundle.profile, tmp_path / "profiles")
     plan = write_test_bootstrap_add_plan(bundle.plan, tmp_path / "plan.json")
@@ -569,6 +934,10 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     assert report["success"] is success
     assert report["recovered_after_uncertain"] is (case == "eof-ok")
     assert report["schema_version"] == ("2.0" if case == "no-id" else "1.0")
+    if case.startswith("conflict-"):
+        assert report["state"] == ("failed" if status == 401 else "etag_conflict")
+        assert report["safe_findings"] == ["unauthorized" if status == 401 else "etag_conflict"]
+        assert wire.final_get == 0 and report["api_call_count"] == 2
     captured = capsys.readouterr()
     assert f"state={report['state']}" in captured.out
     assert f"API-calls={wire.reads + 1}" in captured.out

@@ -114,6 +114,8 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     """Own one Calendar transport. The shared read and refresh transport stays intact."""
     started = False
     claimed = False
+    rejection: int | None = None
+    operation = "events.import" if method == "POST" else "events.patch"
     owned = None
     try:
         import google_auth_httplib2  # type: ignore[import-untyped]
@@ -160,8 +162,26 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     # Includes RemoteDisconnected. Stop before httplib2 reconnects.
                     raise lost from None
 
+        class MutationHttp(httplib2.Http):  # type: ignore[misc]
+            def _conn_request(
+                self, conn: Any, request_uri: str, verb: str, body: Any, headers: Any
+            ) -> tuple[Any, bytes]:
+                nonlocal rejection
+                response, content = super()._conn_request(conn, request_uri, verb, body, headers)
+                # The body has been read and decompressed. Challenge parsing and
+                # SDK callbacks/error decoding can still fail or change the status.
+                if (
+                    type(conn) is Connection
+                    and claimed
+                    and started
+                    and verb == method
+                    and response.status in (401, 412)
+                ):
+                    rejection = response.status
+                return response, content
+
         source = shared.http
-        owned = httplib2.Http(
+        owned = MutationHttp(
             timeout=source.timeout,
             proxy_info=source.proxy_info,
             ca_certs=source.ca_certs,
@@ -179,7 +199,6 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # when the refresh itself uses POST. Only the Calendar call is guarded.
         authorized._request = shared._request
         authorized.request = partial(authorized.request, connection_type=Connection)
-        operation = "events.import" if method == "POST" else "events.patch"
         try:
             yield authorized
         except _MutationDeliveryUnknown as exc:
@@ -189,17 +208,36 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
             if exc is not lost or not started:
                 raise
             raise _MutationDeliveryUnknown(operation) from None
-    except Exception:
-        if started:
-            raise
-        raise TestWriteClientError(
-            "test_write_guard_failed", "Test mutation could not be sent safely"
-        ) from None
+    except Exception as exc:
+        if not started:
+            raise TestWriteClientError(
+                "test_write_guard_failed", "Test mutation could not be sent safely"
+            ) from None
+        if rejection is None:
+            # An exception replayed by a callback cannot establish a wire refusal.
+            safe = safe_google_error_from_exception(exc, attempt=1, operation=operation)
+            if safe.status not in (401, 412) and not (
+                safe.status is None and safe.reason in ("unauthorized", "etag_conflict")
+            ):
+                raise
+            raise SafeGoogleError(
+                status=None, reason="unknown", retryable=False, attempt=1, operation=operation
+            ) from None
     finally:
         if owned is not None:
             # A close error cannot change the provider outcome or mask an interrupt.
             with suppress(OSError):
                 owned.close()
+
+    # A callback can turn an SDK error into an apparent normal return.
+    if rejection is not None:
+        raise SafeGoogleError(
+            status=rejection,
+            reason="unauthorized" if rejection == 401 else "etag_conflict",
+            retryable=False,
+            attempt=1,
+            operation=operation,
+        )
 
 
 def _sdk_json_decoder(request: Any) -> CodeType | None:
@@ -281,10 +319,13 @@ def _send_mutation(request: Any, method: str) -> Mapping[str, object]:
     except (TestWriteClientError, _MutationDeliveryUnknown):
         raise
     except Exception as exc:
-        raise safe_google_error_from_exception(exc, attempt=1, operation=operation) from None
-    if decode_failed:
-        raise _MutationResponseDecodeError(operation)
-    raise _InvalidMutationResponse(operation)
+        failure = safe_google_error_from_exception(exc, attempt=1, operation=operation)
+    else:
+        if decode_failed:
+            raise _MutationResponseDecodeError(operation)
+        raise _InvalidMutationResponse(operation)
+    # Raising inside the handler would retain the SDK exception via __context__.
+    raise failure
 
 
 def _is_response_mapping(response: object) -> TypeGuard[Mapping[str, object]]:
