@@ -181,21 +181,41 @@ uses the same recovery reads as for a lost response in the following cases.
   the response while acquiring the status and headers. This includes
   `RemoteDisconnected`, `BadStatusLine` and `ResponseNotReady`. Reconciliation
   starts without reconnecting to send the mutation again.
+- This request's HTTP 2xx response (except 204) fails during body reading
+  (`http.client.IncompleteRead`) or decompression
+  (`httplib2.FailedToDecompressContent`). The runner reconciles by reading
+  the observed state and never repeats the import or patch.
 - `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string key.
 - The SDK receives an HTTP 2xx response for this request and its JSON deserializer
   raises `UnicodeDecodeError` while decoding that response body as UTF-8.
   The SDK skips body decoding for HTTP 204.
 
-A response callback alone cannot establish success. A status line alone cannot
-establish a completed refusal. Incomplete body reads and decompression failures
-retain their existing classifications, even after a 401 or 412 status line.
-Other HTTP statuses (including 403, 429 and 500) and decode exceptions without
-the required evidence also keep their existing handling. A string-keyed import
-response with no usable event ID follows the acknowledged-import v2 stop below.
+Only the dedicated connection for the current method supplies the status.
+After sending starts, `getresponse()` returns the HTTP response with its headers.
+The SDK normally processes a body for successful responses except 204. At
+this point the adapter can identify a 2xx body failure, but a status alone
+cannot establish a completed refusal. A 401 or 412 interrupted during reading
+or decompression still stops as `unknown` / `FAILED` without a recovery read.
+A completed 401 or 412 follows the confirmed refusal rules above.
+
+The adapter checks the raising functions within httplib2's `Http._conn_request`
+because the same exception types can arise outside this response. On dependency
+or Python upgrades, recheck the direct code paths from `HTTPResponse.read` to
+`_safe_read` or `_read_chunked` and from `_conn_request` to `_decompressContent`
+(gzip, deflate and zlib in httplib2 0.32.0). An unrecognized path or an older
+traceback tail does not qualify. Exception attributes, authentication refresh,
+shared reads, callbacks and SDK postprocessing cannot supply this evidence.
+Other transport errors, HTTP statuses (including 403, 429 and 500) and decode
+exceptions without the required evidence keep their existing handling. A
+string-keyed import response without a usable event ID follows the v2 stop below.
 
 For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
 
 For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. A 412 on the verification GET is a read-back failure.
+
+Recovery verifies the observed state. Another writer may have produced it.
+The observation cannot establish which request applied the change or how many
+changes occurred.
 
 Every successful mutation requires post-write read-back. A mismatch stops the run. The tool performs no automatic delete, rollback, reapply, or batch operation.
 
