@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import traceback
 from collections import Counter
 from http.client import HTTPConnection, ResponseNotReady
 from urllib.parse import parse_qs, urlsplit
@@ -17,7 +18,11 @@ from tridentine_calendar_google_sync.google_errors import SafeGoogleError
 from tridentine_calendar_google_sync.google_optional import load_google_optional_bindings
 from tridentine_calendar_google_sync.google_test_write_client import (
     GoogleTestCalendarWriteClient,
+    _MutationDeliveryUnknown,
     build_test_calendar_write_client,
+)
+from tridentine_calendar_google_sync.google_test_write_client import (
+    TestWriteClientError as ClientError,
 )
 from tridentine_calendar_google_sync.sensitive_paths import atomic_write_private_text
 from tridentine_calendar_google_sync.test_write_journal import (
@@ -183,13 +188,13 @@ class _Wire:
             return _reply(412)
         if self.completed == 1:
             if case == "bad-status":
-                return b"not a status line\r\n"
+                return _PRIVATE.encode() + b"\r\n"
             if case == "not-ready":
-                raise ResponseNotReady()
+                raise ResponseNotReady(_PRIVATE)
             if case == "reset":
-                raise ConnectionResetError()
+                raise ConnectionResetError(_PRIVATE)
             if case == "timeout":
-                raise TimeoutError()
+                raise TimeoutError(_PRIVATE)
             if case == "interrupt":
                 raise KeyboardInterrupt()
             if case in {
@@ -301,6 +306,9 @@ def _setup(tmp_path, monkeypatch, update, case):
         wire.counts["dispatch"] += 1
         try:
             return dispatch(client, **kwargs)
+        except ClientError as exc:
+            wire.last_error = exc
+            raise
         except SafeGoogleError as exc:
             wire.last_error = exc
             wire.classified.append(
@@ -320,6 +328,12 @@ def _setup(tmp_path, monkeypatch, update, case):
                 req.http = object()
             if wire.case == "build-failed":
                 raise TimeoutError(_PRIVATE)
+            if wire.case == "build-value":
+                raise ValueError(_PRIVATE)
+            if wire.case == "build-chained":
+                raise ClientError("test_write_guard_failed", "Local guard") from ValueError(
+                    _PRIVATE
+                )
 
     def count_execute(req, *args, **kw):
         assert kw["num_retries"] == 0
@@ -356,6 +370,14 @@ def _setup(tmp_path, monkeypatch, update, case):
     monkeypatch.setattr(HttpRequest, "execute", count_execute)
     monkeypatch.setattr(HTTPConnection, "request", count_http)
     return wire
+
+
+def _assert_detached(error):
+    # Inspect the exception that crossed the public client boundary, outside the runner.
+    assert error.__context__ is error.__cause__ is None
+    assert _PRIVATE not in str(error)
+    assert _PRIVATE not in repr(error)
+    assert _PRIVATE not in "".join(traceback.format_exception(error))
 
 
 def _evidence(tmp_path, result):
@@ -436,6 +458,11 @@ def test_sent_without_usable_response(tmp_path, monkeypatch, update, case):
     wire = _setup(tmp_path, monkeypatch, update, case)
     result = wire.execute()
     wire.check(result)
+    _assert_detached(wire.last_error)
+    if case != "decode":
+        assert type(wire.last_error) is _MutationDeliveryUnknown
+        operation = "events.patch" if update else "events.import"
+        assert wire.classified == [(None, "transport_error", False, 1, operation)]
     assert wire.partial == int(case == "partial")
     assert wire.final_get == 1 and wire.order[-1] == ("get" if update else "uid")
     assert result.api_call_count == (10 if case == "budget-eof" else 3 + int(update))
@@ -481,7 +508,9 @@ def test_rejection_or_unclassified_body_error(tmp_path, monkeypatch, update, cas
     _evidence(tmp_path, result)
 
 
-@pytest.mark.parametrize("case", ["one-slot", "refresh-failed", "unsafe", "build-failed"])
+@pytest.mark.parametrize(
+    "case", ["one-slot", "refresh-failed", "unsafe", "build-failed", "build-value", "build-chained"]
+)
 def test_rejected_before_send(tmp_path, monkeypatch, update, case):
     wire = _setup(tmp_path, monkeypatch, update, case)
     result = wire.execute()
@@ -494,6 +523,16 @@ def test_rejected_before_send(tmp_path, monkeypatch, update, case):
     assert wire.auth == int(case == "refresh-failed")
     assert result.api_call_count == wire.reads == (9 if case == "one-slot" else 1 + int(update))
     assert wire.counts["execute"] == int(case == "refresh-failed")
+    if case != "one-slot":
+        assert type(wire.last_error) is ClientError
+        _assert_detached(wire.last_error)
+        assert wire.last_error.code == "test_write_guard_failed"
+        if case == "build-chained":
+            assert wire.last_error.public_message == "Local guard"
+        elif case.startswith("build-"):
+            assert wire.last_error.public_message == "Test mutation could not be constructed"
+        else:
+            assert wire.last_error.public_message == "Test mutation could not be sent safely"
     _evidence(tmp_path, result)
 
 
@@ -549,7 +588,7 @@ def _assert_refusal(tmp_path, wire, status):
     )
     assert wire.classified == [(status, reason, False, 1, operation)], wire.sdk_errors
     assert type(wire.last_error) is SafeGoogleError
-    assert wire.last_error.__context__ is wire.last_error.__cause__ is None
+    _assert_detached(wire.last_error)
     assert wire.final_get == 0
     assert wire.reads == wire.pages + int(patch)
     assert result.api_call_count == wire.reads + 1
@@ -731,6 +770,8 @@ def test_refresh_refusal_is_preflight(tmp_path, monkeypatch, update, status):
     assert result.journal.entries[-1].phase.value == "preflight"
     assert result.safe_findings == ("test_write_guard_failed",)
     assert not wire.classified
+    assert type(wire.last_error) is ClientError
+    _assert_detached(wire.last_error)
     _evidence(tmp_path, result)
 
 
@@ -767,6 +808,19 @@ def test_post_ack_get_conflict_is_read_back_failure(tmp_path, monkeypatch, updat
         ("read_back", "failed"),
     ]
     _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_refusal_survives_sdk_error_construction_failure(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _google_error(status, "backendError")
+
+    def fail(*args, **kwargs):
+        raise ValueError(_PRIVATE)
+
+    monkeypatch.setattr("googleapiclient.http.HttpError", fail)
+    _assert_refusal(tmp_path, wire, status)
+    assert wire.sdk_errors == ["ValueError"]
 
 
 @pytest.mark.parametrize("status", [401, 412])
@@ -831,6 +885,33 @@ def test_refusal_does_not_cross_requests(tmp_path, monkeypatch, update, status, 
         assert wire.final_get == 1
 
 
+def test_replayed_delivery_error_is_not_current_evidence(tmp_path, monkeypatch, update):
+    wire = _setup(tmp_path, monkeypatch, update, "timeout")
+    assert wire.execute().recovered_after_uncertain
+    prior = wire.last_error
+    assert type(prior) is _MutationDeliveryUnknown
+    _assert_detached(prior)
+    origin = ValueError(_PRIVATE)
+
+    def callback(response):
+        assert response.status == 200
+        raise prior from origin
+
+    wire.case = "normal"
+    wire.callback = callback
+    wire.started = wire.completed = wire.reads = wire.final_get = 0
+    result = wire.execute()
+    assert prior.__cause__ is origin
+    assert type(wire.last_error) is SafeGoogleError
+    _assert_detached(wire.last_error)
+    assert wire.classified[-1][:3] == (None, "transport_error", False)
+    assert result.state.value == "failed" and result.safe_findings == ("transport_error",)
+    assert wire.final_get == result.mutation_retry_count == 0
+    assert wire.started == wire.completed == result.mutation_attempt_count == 1
+    assert wire.counts["http_request"] == wire.counts["execute"] == 2
+    _evidence(tmp_path, result)
+
+
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 def test_refusal_callback_interrupt_propagates(tmp_path, monkeypatch, update, interrupt):
     wire = _setup(tmp_path, monkeypatch, update, "normal")
@@ -857,6 +938,8 @@ def test_refusal_callback_interrupt_propagates(tmp_path, monkeypatch, update, in
     [
         "normal",
         "401-ok",
+        "build-failed",
+        "partial",
         "eof-ok",
         "insufficient",
         "lookup-failed",
@@ -927,12 +1010,16 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     journal = load_test_write_journal(journal_path)
     report = json.loads(report_path.read_bytes())
     verify_test_write_json_report(report, journal)
-    success = case in {"normal", "eof-ok"}
+    recovered = case in {"eof-ok", "partial"}
+    success = case == "normal" or recovered
     assert code == (cli.EXIT_VALID if success else cli.EXIT_FATAL_GUARD)
-    assert wire.started == wire.completed == report["mutation_attempt_count"] == 1
+    attempts = int(case != "build-failed")
+    assert wire.started == wire.completed + wire.partial == attempts
+    assert report["mutation_attempt_count"] == attempts
+    assert wire.partial == int(case == "partial")
     assert wire.auth == report["mutation_retry_count"] == 0
     assert report["success"] is success
-    assert report["recovered_after_uncertain"] is (case == "eof-ok")
+    assert report["recovered_after_uncertain"] is recovered
     assert report["schema_version"] == ("2.0" if case == "no-id" else "1.0")
     if case.startswith("conflict-"):
         assert report["state"] == ("failed" if status == 401 else "etag_conflict")
@@ -940,8 +1027,8 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
         assert wire.final_get == 0 and report["api_call_count"] == 2
     captured = capsys.readouterr()
     assert f"state={report['state']}" in captured.out
-    assert f"API-calls={wire.reads + 1}" in captured.out
-    assert "mutation-attempts=1" in captured.out and "mutation-retries=0" in captured.out
+    assert f"API-calls={wire.reads + attempts}" in captured.out
+    assert f"mutation-attempts={attempts}" in captured.out and "mutation-retries=0" in captured.out
     public = captured.out + captured.err + repr(report) + repr(journal)
     for private in (
         _PRIVATE,

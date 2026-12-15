@@ -310,21 +310,31 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
             request.postproc = process
 
 
+def _construction_failure(exc: Exception) -> TestWriteClientError:
+    if isinstance(exc, TestWriteClientError):
+        return TestWriteClientError(exc.code, exc.public_message)
+    return TestWriteClientError("test_write_guard_failed", "Test mutation could not be constructed")
+
+
 def _send_mutation(request: Any, method: str) -> Mapping[str, object]:
     operation = "events.import" if method == "POST" else "events.patch"
+    failure: TestWriteClientError | SafeGoogleError
     try:
         response, decode_failed = _execute_mutation(request, method)
         if _is_response_mapping(response):
             return response
-    except (TestWriteClientError, _MutationDeliveryUnknown):
-        raise
+    except TestWriteClientError as exc:
+        failure = TestWriteClientError(exc.code, exc.public_message)
+    except _MutationDeliveryUnknown:
+        failure = _MutationDeliveryUnknown(operation)
     except Exception as exc:
         failure = safe_google_error_from_exception(exc, attempt=1, operation=operation)
     else:
         if decode_failed:
             raise _MutationResponseDecodeError(operation)
         raise _InvalidMutationResponse(operation)
-    # Raising inside the handler would retain the SDK exception via __context__.
+    # A fresh exception raised outside the handler keeps the classification but
+    # drops the transport chain, even when an internal raise used "from None".
     raise failure
 
 
@@ -549,13 +559,11 @@ class GoogleTestCalendarWriteClient:
                 body=dict(body),
                 fields=TEST_WRITE_EVENT_FIELDS,
             )
-        except TestWriteClientError:
-            raise
-        except Exception:
-            raise TestWriteClientError(
-                "test_write_guard_failed", "Test mutation could not be constructed"
-            ) from None
-        return _send_mutation(request, "POST")
+        except Exception as exc:
+            failure = _construction_failure(exc)
+        else:
+            return _send_mutation(request, "POST")
+        raise failure
 
     def patch_event(
         self,
@@ -589,13 +597,11 @@ class GoogleTestCalendarWriteClient:
                     "Conditional Test patch could not be constructed",
                 )
             headers["If-Match"] = etag
-        except TestWriteClientError:
-            raise
-        except Exception:
-            raise TestWriteClientError(
-                "test_write_guard_failed", "Test mutation could not be constructed"
-            ) from None
-        return _send_mutation(request, "PATCH")
+        except Exception as exc:
+            failure = _construction_failure(exc)
+        else:
+            return _send_mutation(request, "PATCH")
+        raise failure
 
 
 def build_test_calendar_write_client(
