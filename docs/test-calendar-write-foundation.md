@@ -129,24 +129,73 @@ Update uses `events.patch` with only changed source-managed fields. Date changes
 
 ## Retry, uncertain outcomes, and verification
 
-Read-only list/get calls may use the existing bounded read retry policy. Import and patch have a maximum of one mutation attempt and zero mutation retries.
+The runner counts logical API calls. It allows at most ten and requires two
+remaining slots before a mutation, one for the mutation and one for the first
+verification read. It dispatches at most one import or patch with
+`num_retries=0`. The adapter gives that execution a separate HTTPS transport.
+The first Calendar mutation request consumes the transport's single attempt,
+even if only part of the request is sent. The adapter prevents another send
+on reconnection, HTTP authentication challenge, or redirect. It closes only
+the transport it owns. If it cannot install these controls, it stops before
+sending the mutation.
+
+Credentials can still refresh before sending, through the original authentication
+transport. A mutation never triggers a refresh and resend after HTTP 401.
+
+### Confirmed mutation refusals
+
+For the current import or patch, the adapter records a 401 or 412 only after
+the dedicated connection has sent the request and httplib2 has finished reading
+the response body and any required decompression. The HTTP status takes
+precedence over the error message, body code, reason and SDK details, even if
+authentication challenge parsing or SDK error construction fails.
+
+- HTTP 401 ends in `FAILED` with `unauthorized`.
+- HTTP 412 ends in `ETAG_CONFLICT` with `etag_conflict`.
+
+Both record `MUTATION/FAILED` in v1 with one attempt, zero retries and both
+verification and recovery flags false. Neither triggers a verification GET
+or a recovery lookup. Another writer could have produced the desired state
+even though this request was rejected. Refresh responses, read responses,
+callbacks and earlier requests cannot supply the refusal status.
+
+### Read accounting and uncertain outcomes
+
+Read-only list/get calls keep their bounded retry policy and normal authentication
+behavior. A read can also be retried inside the HTTP or authentication library.
+Those internal requests do not increment the runner's API or read retry counters.
+For example, a retry inside the final GET can produce eleven Calendar HTTP
+requests with ten logical API calls. Authentication requests are separate.
+These counters cannot establish how many changes the remote service applied.
+
+When updating google-api-python-client, google-auth-httplib2, httplib2, google-auth
+or Python, recheck the SDK transport override, pre-send refresh and the
+wire-level regression tests. In httplib2 0.32.0, `Http._conn_request` returns
+after body reading and decompression, before challenge parsing and SDK response
+callbacks. Revalidate that ordering and the SDK JSON decoder boundary on upgrades.
 
 For import and patch, the v1 journal records `MUTATION/UNCERTAIN` and the runner
-uses the same recovery reads as for a lost response in either of these cases.
+uses the same recovery reads as for a lost response in the following cases.
 
+- A send that has started fails with a transport error, or the connection loses
+  the response while acquiring the status and headers. This includes
+  `RemoteDisconnected`, `BadStatusLine` and `ResponseNotReady`. Reconciliation
+  starts without reconnecting to send the mutation again.
 - `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string key.
 - The SDK receives an HTTP 2xx response for this request and its JSON deserializer
   raises `UnicodeDecodeError` while decoding that response body as UTF-8.
   The SDK skips body decoding for HTTP 204.
 
-A response callback alone cannot establish success. A decode exception without
-that request-specific evidence, other exceptions from `execute`, and HTTP refusals
-keep their existing classifications. A string-keyed import response with no
-usable event ID follows the acknowledged-import v2 stop below.
+A response callback alone cannot establish success. A status line alone cannot
+establish a completed refusal. Incomplete body reads and decompression failures
+retain their existing classifications, even after a 401 or 412 status line.
+Other HTTP statuses (including 403, 429 and 500) and decode exceptions without
+the required evidence also keep their existing handling. A string-keyed import
+response with no usable event ID follows the acknowledged-import v2 stop below.
 
 For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
 
-For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. HTTP 412 on the mutation is an ETag conflict.
+For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. A 412 on the verification GET is a read-back failure.
 
 Every successful mutation requires post-write read-back. A mismatch stops the run. The tool performs no automatic delete, rollback, reapply, or batch operation.
 

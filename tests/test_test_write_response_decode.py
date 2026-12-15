@@ -10,6 +10,7 @@ import pytest
 from phase5a1_helpers import make_prewrite_target_config, prewrite_page
 from test_cli_phase5c0 import _run_stopped_write_cli
 from test_google_test_write_client_phase5a import _Events, _import_body
+from test_google_test_write_client_phase5a import synthetic_mutation_http as synthetic_mutation_http
 from test_test_write_transport_phase5a import _assert_recovery_result, _budget_inputs
 
 from tridentine_calendar_google_sync.google_errors import SafeGoogleError
@@ -19,7 +20,7 @@ from tridentine_calendar_google_sync.test_write_transport import (
 )
 from tridentine_calendar_google_sync.test_write_transport import run_test_calendar_write
 
-pytestmark = pytest.mark.google_test_write
+pytestmark = [pytest.mark.google_test_write, pytest.mark.usefixtures("synthetic_mutation_http")]
 
 _MARKER = "SYNTHETIC_DECODE_PRIVATE"
 _BAD = _MARKER.encode() + b"\xff"
@@ -72,10 +73,11 @@ class _HttpService(_Events):
         self.originals.append((request, process))
         execute = request.execute
 
-        def observed(*, num_retries: int) -> object:
+        def observed(*, num_retries: int, http=None) -> object:
+            assert http is (self if method in {"import", "patch"} else None)
             self.executions.append((method, num_retries))
             try:
-                return execute(num_retries=num_retries)
+                return execute(http=http, num_retries=num_retries)
             except UnicodeDecodeError as exc:
                 trace = exc.__traceback__
                 while trace is not None:

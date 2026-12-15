@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Any, cast
 
 import pytest
@@ -36,13 +37,29 @@ pytestmark = pytest.mark.google_test_write
 SYNTHETIC_OTHER_CALENDAR_ID = "other-owned-target@example.invalid"
 
 
+@pytest.fixture
+def synthetic_mutation_http(monkeypatch):
+    """Supply only the scripted SDK doubles used by the adapter/response unit tests."""
+    from tridentine_calendar_google_sync import google_test_write_client
+
+    @contextmanager
+    def scripted(request, method):
+        assert isinstance(request.http, _Events)
+        assert method in {"POST", "PATCH"}
+        yield request.http
+
+    monkeypatch.setattr(google_test_write_client, "_mutation_http", scripted)
+
+
 class _Request:
-    def __init__(self, response: object) -> None:
+    def __init__(self, response: object, http: _Events) -> None:
+        self.http = http
         self.response = response
         self.headers: dict[str, str] = {}
         self.execute_calls: list[int] = []
 
-    def execute(self, *, num_retries: int) -> object:
+    def execute(self, *, num_retries: int, http=None) -> object:
+        assert http is self.http or http is None
         self.execute_calls.append(num_retries)
         return self.response
 
@@ -60,7 +77,7 @@ class _Events:
 
     def _request(self, method: str, parameters: dict[str, object]) -> _Request:
         self.calls.append((method, parameters))
-        request = _Request(self.responses[method])
+        request = _Request(self.responses[method], self)
         self.requests[method] = request
         return request
 
@@ -169,6 +186,7 @@ def test_list_and_get_use_partial_fields_and_zero_library_retries() -> None:
     assert service.event_resource.requests["get"].execute_calls == [0]
 
 
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_import_uses_exact_allowlisted_body_and_no_second_attempt() -> None:
     service = _Service()
     client = _client(service)
@@ -226,6 +244,7 @@ def test_patch_rejects_empty_forbidden_array_or_invalid_date_body(
         validate_patch_body(body)
 
 
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_patch_sets_exact_if_match_and_changed_fields_only() -> None:
     service = _Service()
     client = _client(service)
@@ -322,6 +341,7 @@ def test_per_call_target_substitution_is_structurally_rejected(operation: str) -
     assert service.event_resource.calls == []
 
 
+@pytest.mark.usefixtures("synthetic_mutation_http")
 def test_caller_cannot_retarget_client_by_mutating_the_original_config() -> None:
     service = _Service()
     target = make_test_target_config()
