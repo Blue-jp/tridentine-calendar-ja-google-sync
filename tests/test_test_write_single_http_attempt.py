@@ -545,12 +545,30 @@ def test_rejected_before_send(tmp_path, monkeypatch, update, case):
     _evidence(tmp_path, result)
 
 
+def _assert_duplicate_stop(journal):
+    assert journal.schema_version == "1.0" and journal.operation.value == "add"
+    assert journal.state.value == "uncertain"
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "uncertain", "write_outcome_uncertain"),
+        ("uncertain_check", "uncertain", "duplicate_identity"),
+    ]
+    assert [e.mutation_attempt_count for e in journal.entries] == [0, 1, 1]
+    assert journal.mutation_attempt_count == 1 and journal.mutation_retry_count == 0
+    assert all(
+        e.mutation_retry_count == 0 and not e.recovered_after_uncertain for e in journal.entries
+    )
+    assert not journal.recovered_after_uncertain
+
+
 @pytest.mark.parametrize("case", ["duplicate", "no-id"])
 def test_add_terminal_contracts(tmp_path, monkeypatch, case):
     wire = _setup(tmp_path, monkeypatch, False, case)
     result = wire.execute()
     wire.check(result)
-    assert result.state.value == "failed"
+    assert result.state.value == ("failed" if case == "no-id" else "uncertain")
+    if case == "duplicate":
+        _assert_duplicate_stop(result.journal)
     assert result.schema_version == ("2.0" if case == "no-id" else "1.0")
     assert result.safe_findings == (
         ("test_write_read_back_identity_missing" if case == "no-id" else "duplicate_identity"),
@@ -755,11 +773,17 @@ class _BodyService:
         assert wire.completed == 1
         if self.outcome == "other":
             self.events = [{**wire.desired, "etag": "other-version"}]
-        elif self.outcome != "unchanged":
+        elif self.outcome not in {"unchanged", "others-only"}:
             previous = self.events[0] if self.events else {"id": wire.desired["id"]}
             event = {**previous, **wire.payload, "etag": "new-version"}
             self.events = [event]
             self.applied += 1
+        if self.outcome in {"applied-and-other", "others-only"}:
+            # Persist the competing writes before the reply is lost or damaged.
+            for i in range(len(self.events), 2):
+                self.events.append({**wire.desired, "id": f"{_PRIVATE}-{i}", "etag": _PRIVATE})
+        if self.kind == "eof":
+            return b""
         if self.status in (401, 412):
             return _reply(self.status)
         return _broken_body(self.status, self.kind)
@@ -849,9 +873,40 @@ def test_body_failure_identity_evidence(tmp_path, monkeypatch, update, outcome):
     assert result.journal.entries[1].status.value == "uncertain"
     assert not result.read_back_verified and not result.recovered_after_uncertain
     duplicate = outcome == "duplicate"
-    assert result.state.value == ("failed" if duplicate else "uncertain")
+    assert result.state.value == "uncertain"
+    if duplicate:
+        # Only the returned page has two rows in this case.
+        assert len(service.events) == 1
+        _assert_duplicate_stop(result.journal)
     reason = "duplicate_identity" if duplicate else "write_outcome_uncertain"
     assert result.safe_findings == (reason,)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("kind", "outcome"),
+    [
+        ("eof", "applied-and-other"),
+        ("eof", "others-only"),
+        ("cut", "applied-and-other"),
+        ("gzip", "applied-and-other"),
+    ],
+)
+def test_import_recovery_with_competing_writes(tmp_path, monkeypatch, kind, outcome):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    service = _BodyService(wire, kind, outcome=outcome)
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == int(outcome == "applied-and-other")
+    assert len(service.events) == len({row["id"] for row in service.events}) == 2
+    assert {row["iCalUID"] for row in service.events} == {wire.payload["iCalUID"]}
+    assert wire.order == ["list", "import", "uid"] and wire.final_get == 1
+    assert type(wire.last_error) is _MutationDeliveryUnknown
+    _assert_detached(wire.last_error)
+    assert result.state.value == "uncertain" and result.safe_findings == ("duplicate_identity",)
+    assert not result.success and result.stopped and not result.read_back_verified
+    assert not result.recovered_after_uncertain
+    _assert_duplicate_stop(result.journal)
     _evidence(tmp_path, result)
 
 
@@ -1199,24 +1254,7 @@ def test_refusal_callback_interrupt_propagates(tmp_path, monkeypatch, update, in
     assert wire.completed == wire.final_get == 1
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "normal",
-        "401-ok",
-        "build-failed",
-        "partial",
-        "eof-ok",
-        "insufficient",
-        "lookup-failed",
-        "no-id",
-        "conflict-401",
-        "conflict-412",
-        "body-cut",
-        "body-gzip",
-    ],
-)
-def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
+def _run_bootstrap_cli(tmp_path, monkeypatch, wire, report_format):
     from conftest import write_profile_directory
     from test_cli_phase5c0 import (
         bootstrap_inputs,
@@ -1228,13 +1266,6 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
 
     from tridentine_calendar_google_sync import cli
 
-    wire = _setup(tmp_path, monkeypatch, False, case)
-    if case.startswith("body-"):
-        outcome = "applied" if case == "body-cut" else "unchanged"
-        _BodyService(wire, case.removeprefix("body-"), outcome=outcome)
-    if case.startswith("conflict-"):
-        status = int(case[-3:])
-        wire.mutate = lambda: _google_error(status, "backendError")
     bundle, spec, confirmation = bootstrap_inputs(tmp_path)
     profiles = write_profile_directory(bundle.profile, tmp_path / "profiles")
     plan = write_test_bootstrap_add_plan(bundle.plan, tmp_path / "plan.json")
@@ -1244,7 +1275,7 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     )
     target = write_test_target_config(bundle.target, tmp_path / "target.toml")
     journal_path = tmp_path / "journal.json"
-    report_path = tmp_path / "report.json"
+    report_path = tmp_path / f"report.{report_format}"
     monkeypatch.setattr(cli, "load_test_write_credentials", lambda *a, **kw: wire.credentials)
     code = cli.main(
         [
@@ -1275,11 +1306,41 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
             "--report-output",
             str(report_path),
             "--format",
-            "json",
+            report_format,
         ]
     )
-    journal = load_test_write_journal(journal_path)
-    report = json.loads(report_path.read_bytes())
+    return code, load_test_write_journal(journal_path), report_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "401-ok",
+        "build-failed",
+        "partial",
+        "eof-ok",
+        "insufficient",
+        "lookup-failed",
+        "no-id",
+        "conflict-401",
+        "conflict-412",
+        "body-cut",
+        "body-gzip",
+    ],
+)
+def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
+    from tridentine_calendar_google_sync import cli
+
+    wire = _setup(tmp_path, monkeypatch, False, case)
+    if case.startswith("body-"):
+        outcome = "applied" if case == "body-cut" else "unchanged"
+        _BodyService(wire, case.removeprefix("body-"), outcome=outcome)
+    if case.startswith("conflict-"):
+        status = int(case[-3:])
+        wire.mutate = lambda: _google_error(status, "backendError")
+    code, journal, output = _run_bootstrap_cli(tmp_path, monkeypatch, wire, "json")
+    report = json.loads(output)
     verify_test_write_json_report(report, journal)
     recovered = case in {"eof-ok", "partial", "body-cut"}
     if case.startswith("body-"):
@@ -1314,3 +1375,35 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
         wire.desired["description"],
     ):
         assert private not in public
+
+
+@pytest.mark.parametrize("report_format", ["json", "text"])
+def test_cli_persists_duplicate_import_stop(tmp_path, monkeypatch, capsys, report_format):
+    from tridentine_calendar_google_sync import cli
+
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    service = _BodyService(wire, "cut", outcome="applied-and-other")
+    code, journal, output = _run_bootstrap_cli(tmp_path, monkeypatch, wire, report_format)
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_FATAL_GUARD == 5
+    assert service.applied == wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert len(service.events) == 2 and wire.order == ["list", "import", "uid"]
+    _assert_detached(wire.last_error)
+    _assert_duplicate_stop(journal)
+    assert "state=uncertain" in captured.out and "success=no" in captured.out
+    assert "mutation-attempts=1" in captured.out and "mutation-retries=0" in captured.out
+    if report_format == "json":
+        report = json.loads(output)
+        verify_test_write_json_report(report, journal)
+        assert report["state"] == "uncertain" and report["safe_findings"] == ["duplicate_identity"]
+        assert report["stopped"] and not report["success"]
+        assert not report["read_back_verified"] and not report["recovered_after_uncertain"]
+    else:
+        assert "state: uncertain" in output and "safe findings: duplicate_identity" in output
+        assert "stopped: yes" in output and "success: no" in output
+        assert f"journal hash: {journal.journal_content_hash}" in output
+    public = captured.out + captured.err + output + (tmp_path / "journal.json").read_text("utf-8")
+    assert _PRIVATE not in public and wire.target.calendar_id not in public
+    for row in service.events:
+        for field in ("id", "etag", "iCalUID", "summary", "description"):
+            assert row[field] not in public

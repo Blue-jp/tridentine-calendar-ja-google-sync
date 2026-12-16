@@ -15,7 +15,7 @@ from enum import StrEnum
 from functools import partial
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, model_validator
 
 from tridentine_calendar_google_sync.apply_policy import PRODUCTION_TARGET_REFERENCE
 from tridentine_calendar_google_sync.baseline_models import TrustedBaseline
@@ -66,6 +66,7 @@ from tridentine_calendar_google_sync.test_write_journal import (
     TestWriteJournalEntryStatus,
     TestWriteJournalPhase,
     TestWriteJournalState,
+    _has_duplicate_recovery,
     append_test_write_journal_entry,
     finalize_test_write_missing_identity_journal,
     initialize_test_write_journal,
@@ -141,6 +142,33 @@ class TestWriteExecutionResult(StrictFrozenModel):
     safe_findings: tuple[str, ...]
     journal: TestWriteJournal
     result_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_duplicate_fields(cls, value: object, info: ValidationInfo) -> object:
+        # A before validator materializes JSON arrays as lists even in strict mode.
+        # Preserve JSON tuple decoding without accepting lists from Python callers.
+        if (
+            info.mode == "json"
+            and isinstance(value, dict)
+            and isinstance(value.get("safe_findings"), list)
+        ):
+            value = {**value, "safe_findings": tuple(value["safe_findings"])}
+        if (
+            isinstance(value, dict)
+            and value.get("state") == TestWriteExecutionState.UNCERTAIN
+            and isinstance(value.get("safe_findings"), (list, tuple))
+            and "duplicate_identity" in value["safe_findings"]
+            and (
+                not cls.model_fields.keys() <= value.keys()
+                or type(value["mutation_retry_count"]) is not int
+                or value["test_only"] is not True
+                or value["production_locked"] is not True
+                or value["live_test_write"] is not True
+            )
+        ):
+            raise ValueError("Invalid duplicate recovery result fields")
+        return value
 
     @model_validator(mode="after")
     def terminal_shape(self) -> Self:
@@ -330,7 +358,19 @@ def calculate_test_write_execution_result_hash(result: TestWriteExecutionResult)
 def verify_test_write_execution_result(result: TestWriteExecutionResult) -> None:
     """Verify journal binding and the deterministic result hash."""
 
-    _verify_test_write_execution_result_semantics(result)
+    if _has_duplicate_recovery(result.journal):
+        # Rebuilding invokes terminal_shape, including the journal binding.
+        # Keep this outside that validator to avoid recursion on model copies.
+        try:
+            validated = TestWriteExecutionResult.model_validate(vars(result), strict=True)
+        except ValueError:
+            validated = None
+        if validated is None:
+            raise TestWriteTransportError(
+                "test_write_result_stop_mismatch", "Invalid duplicate recovery result"
+            )
+    else:
+        _verify_test_write_execution_result_semantics(result)
     if not hmac.compare_digest(
         calculate_test_write_execution_result_hash(result),
         result.result_content_hash,
@@ -734,6 +774,9 @@ def _final_result(
     success = state is TestWriteExecutionState.SUCCEEDED
     provisional = TestWriteExecutionResult(
         schema_version=journal.schema_version,
+        live_test_write=True,
+        test_only=True,
+        production_locked=True,
         result_type=(
             "test-calendar-write-result-v2"
             if journal.schema_version == "2.0"
@@ -1132,8 +1175,11 @@ def run_test_calendar_write(
             )
         read_back_id = returned_id
 
-    try:
-        if mutation_error is not None:
+    if mutation_error is not None:
+        # Only a complete UID search can establish that the lookup was ambiguous.
+        # An exception (even one carrying the same code) is not that observation.
+        code = "write_outcome_uncertain"
+        try:
             if run_spec.operation.operation is TestWriteOperationKind.ADD:
                 matches = _list_uid_matches(
                     client,
@@ -1145,67 +1191,65 @@ def run_test_calendar_write(
                     jitter=jitter,
                 )
                 if len(matches) > 1:
-                    raise TestWriteTransportError(
-                        "duplicate_identity",
-                        "Test import recovery found an ambiguous identity",
-                    )
-                if len(matches) != 1 or not _raw_event_matches_state(
-                    desired,
-                    matches[0],
-                    require_clean_observations=True,
-                ):
-                    raise TestWriteTransportError(
-                        "write_outcome_uncertain",
-                        "Test import outcome could not be verified",
-                    )
-                recovered = matches[0]
+                    code = "duplicate_identity"
+                recovered = matches[0] if len(matches) == 1 else None
             else:
                 event_id = run_spec.operation.google_event_id
-                if event_id is None:
-                    raise TestWriteTransportError(
-                        "write_outcome_uncertain",
-                        "Test patch outcome could not be verified",
+                recovered = None
+                if event_id is not None:
+                    observed = _get_event(
+                        client,
+                        target,
+                        event_id,
+                        counters,
+                        policy=policy,
+                        sleep=sleep,
+                        jitter=jitter,
                     )
-                recovered = _get_event(
-                    client,
-                    target,
-                    event_id,
-                    counters,
-                    policy=policy,
-                    sleep=sleep,
-                    jitter=jitter,
-                )
-                if recovered.get("id") != event_id or not _raw_event_matches_state(
-                    desired,
-                    recovered,
-                    require_clean_observations=True,
-                ):
-                    raise TestWriteTransportError(
-                        "write_outcome_uncertain",
-                        "Test patch outcome could not be verified",
-                    )
-            if not _is_nonempty_string(recovered.get("id")) or not _is_nonempty_string(
-                recovered.get("etag")
-            ):
-                raise TestWriteTransportError(
-                    "write_outcome_uncertain",
-                    "Test write recovery requires an event ID and ETag",
-                )
+                    if observed.get("id") == event_id:
+                        recovered = observed
+            verified = (
+                recovered is not None
+                and _raw_event_matches_state(desired, recovered, require_clean_observations=True)
+                and _is_nonempty_string(recovered.get("id"))
+                and _is_nonempty_string(recovered.get("etag"))
+            )
+        except Exception:
+            verified = False
+
+        # Do not turn journal or result integrity errors into lookup failures.
+        if not verified:
             journal = _append(
                 journal,
                 counters,
                 phase=TestWriteJournalPhase.UNCERTAIN_CHECK,
-                status=TestWriteJournalEntryStatus.RECOVERED,
-                recovered=True,
-                terminal=TestWriteJournalState.COMPLETED,
+                status=TestWriteJournalEntryStatus.UNCERTAIN,
+                code=code,
+                terminal=TestWriteJournalState.UNCERTAIN,
             )
             return _final_result(
                 run_spec,
                 journal,
-                state=TestWriteExecutionState.SUCCEEDED,
-                read_back_verified=True,
+                state=TestWriteExecutionState.UNCERTAIN,
+                read_back_verified=False,
+                findings=(code,),
             )
+        journal = _append(
+            journal,
+            counters,
+            phase=TestWriteJournalPhase.UNCERTAIN_CHECK,
+            status=TestWriteJournalEntryStatus.RECOVERED,
+            recovered=True,
+            terminal=TestWriteJournalState.COMPLETED,
+        )
+        return _final_result(
+            run_spec,
+            journal,
+            state=TestWriteExecutionState.SUCCEEDED,
+            read_back_verified=True,
+        )
 
+    try:
         assert read_back_id is not None
         read_back = _get_event(
             client,
@@ -1240,30 +1284,6 @@ def run_test_calendar_write(
             read_back_verified=True,
         )
     except Exception as exc:
-        if mutation_error is not None:
-            if _safe_code(exc) == "duplicate_identity":
-                return _failed_result(
-                    run_spec,
-                    journal,
-                    counters,
-                    exc,
-                    phase=TestWriteJournalPhase.UNCERTAIN_CHECK,
-                )
-            journal = _append(
-                journal,
-                counters,
-                phase=TestWriteJournalPhase.UNCERTAIN_CHECK,
-                status=TestWriteJournalEntryStatus.UNCERTAIN,
-                code="write_outcome_uncertain",
-                terminal=TestWriteJournalState.UNCERTAIN,
-            )
-            return _final_result(
-                run_spec,
-                journal,
-                state=TestWriteExecutionState.UNCERTAIN,
-                read_back_verified=False,
-                findings=("write_outcome_uncertain",),
-            )
         return _failed_result(
             run_spec,
             journal,

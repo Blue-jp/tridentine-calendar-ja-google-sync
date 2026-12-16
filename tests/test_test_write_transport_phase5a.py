@@ -440,9 +440,9 @@ def _assert_recovery_result(
     api_calls: int,
     recovered: bool,
     duplicate: bool = False,
+    read_retries: int = 0,
 ) -> None:
-    stopped_state = ExecutionState.FAILED if duplicate else ExecutionState.UNCERTAIN
-    assert result.state is (ExecutionState.SUCCEEDED if recovered else stopped_state)
+    assert result.state is (ExecutionState.SUCCEEDED if recovered else ExecutionState.UNCERTAIN)
     assert (
         result.success is result.read_back_verified is result.recovered_after_uncertain is recovered
     )
@@ -460,7 +460,7 @@ def _assert_recovery_result(
     verify_test_write_json_report(report, journal)
     assert journal == result.journal
     assert journal.schema_version == result.schema_version == report["schema_version"] == "1.0"
-    assert journal.state.value == ("completed" if recovered else stopped_state.value)
+    assert journal.state.value == ("completed" if recovered else "uncertain")
     assert report["state"] == result.state.value
     assert report["success"] is result.success
     assert report["stopped"] is result.stopped
@@ -472,12 +472,22 @@ def _assert_recovery_result(
         ("mutation", "uncertain", code),
         (
             "uncertain_check",
-            "recovered" if recovered else stopped_state.value,
+            "recovered" if recovered else "uncertain",
             None if recovered else reason,
         ),
     ]
     assert result.api_call_count == journal.api_call_count == report["api_call_count"] == api_calls
-    assert result.read_retry_count == journal.read_retry_count == report["read_retry_count"] == 0
+    assert (
+        result.read_retry_count
+        == journal.read_retry_count
+        == report["read_retry_count"]
+        == read_retries
+    )
+    assert [entry.mutation_attempt_count for entry in journal.entries] == [0, 1, 1]
+    assert all(entry.mutation_retry_count == 0 for entry in journal.entries)
+    if duplicate:
+        assert journal.operation.value == "add"
+        assert all(not entry.recovered_after_uncertain for entry in journal.entries)
     assert (
         result.mutation_attempt_count
         == journal.mutation_attempt_count
@@ -557,8 +567,10 @@ def test_import_uncertain_nonexact_lookup_stops_without_second_import(
 
     result = _run(spec, bundle, target, client, challenge)
 
-    expected_state = ExecutionState.FAILED if mode == "duplicate" else ExecutionState.UNCERTAIN
-    assert result.state is expected_state
+    assert result.state is ExecutionState.UNCERTAIN
+    _assert_recovery_result(
+        tmp_path, result, api_calls=3, recovered=False, duplicate=mode == "duplicate"
+    )
     expected_code = "duplicate_identity" if mode == "duplicate" else "write_outcome_uncertain"
     assert result.safe_findings == (expected_code,)
     assert result.journal.entries[-1].safe_error_code == expected_code
@@ -566,6 +578,65 @@ def test_import_uncertain_nonexact_lookup_stops_without_second_import(
     assert result.stopped is True
     assert result.mutation_retry_count == 0
     assert [name for name, _values in client.calls].count("import") == 1
+
+
+@pytest.mark.parametrize("report_format", ["json", "text"])
+def test_normal_add_cli_preserves_uncertainty_after_competing_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, report_format: str
+) -> None:
+    from test_test_write_update_provenance import _approved_inputs, _candidate, _cli_args, _run_cli
+
+    from tridentine_calendar_google_sync import cli
+
+    inputs = _approved_inputs(tmp_path, add=True)
+    plan, spec, challenge = _candidate(inputs, "approved")
+    args = _cli_args(inputs, plan, spec, challenge, tmp_path, include_baseline=False)
+    args["--format"] = report_format
+    client = _Client(list_queue=[inputs.page])
+    stored = []
+
+    def import_then_lose_response(*, body):
+        client.calls.append(("import", {"body": body}))
+        stored.append({**body, "id": "synthetic-import", "etag": "synthetic-version"})
+        stored.append({**body, "id": "synthetic-other", "etag": "synthetic-competing-version"})
+        client.list_queue.append(prewrite_page(stored, summary=inputs.target.expected_summary))
+        raise TimeoutError("SYNTHETIC_LOST_REPLY")
+
+    monkeypatch.setattr(client, "import_event", import_then_lose_response)
+    monkeypatch.setattr(cli, "load_google_optional_bindings", Mock())
+    monkeypatch.setattr(cli, "load_test_write_credentials", Mock())
+    monkeypatch.setattr(cli, "build_test_calendar_write_client", Mock(return_value=client))
+    assert _run_cli(args) == cli.EXIT_FATAL_GUARD == 5
+    assert [name for name, _ in client.calls] == ["list", "import", "list"]
+    uid = spec.operation.desired_state.ical_uid
+    assert client.calls[-1][1] == {"page_token": None, "ical_uid": uid}
+    assert [row["iCalUID"] for row in stored] == [uid, uid]
+    assert stored[0]["id"] != stored[1]["id"]
+
+    captured = capsys.readouterr()
+    assert "operation=add; state=uncertain; success=no" in captured.out
+    assert "API-calls=3; mutation-attempts=1; mutation-retries=0" in captured.out
+    journal = load_test_write_journal(tmp_path / "journal.json")
+    assert journal.state.value == "uncertain"
+    assert journal.entries[-1].safe_error_code == "duplicate_identity"
+    text = (tmp_path / "report.json").read_text("utf-8")
+    if report_format == "json":
+        report = json.loads(text)
+        verify_test_write_json_report(report, journal)
+        assert report["state"] == "uncertain" and report["safe_findings"] == ["duplicate_identity"]
+    else:
+        assert "state: uncertain" in text and "safe findings: duplicate_identity" in text
+        assert f"journal hash: {journal.journal_content_hash}" in text
+    public = captured.out + captured.err + text + repr(journal)
+    for private in (
+        "SYNTHETIC_LOST_REPLY",
+        inputs.target.calendar_id,
+        uid,
+        stored[0]["summary"],
+        stored[0]["description"],
+        *(row[key] for row in stored for key in ("id", "etag")),
+    ):
+        assert private not in public
 
 
 def test_exact_update_gets_fresh_etag_patches_changed_fields_once_and_reads_back(
@@ -1014,7 +1085,7 @@ def test_invalid_preflight_read_response_never_starts_recovery(
 
 
 @pytest.mark.usefixtures("synthetic_mutation_http")
-def test_invalid_import_response_with_duplicate_uid_still_fails(
+def test_invalid_import_response_with_duplicate_uid_stays_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec, target, bindings, challenge, _, desired = _budget_inputs(tmp_path, update=False)
@@ -1037,10 +1108,144 @@ def test_invalid_import_response_with_duplicate_uid_still_fails(
         **bindings,
     )
     assert executions == [("list", 0), ("import", 0), ("list", 0)]
-    assert result.state is ExecutionState.FAILED
+    _assert_recovery_result(tmp_path, result, api_calls=3, recovered=False, duplicate=True)
+    assert result.state is ExecutionState.UNCERTAIN
     assert result.safe_findings == ("duplicate_identity",)
     assert result.mutation_attempt_count == 1 and result.mutation_retry_count == 0
     assert result.journal.entries[-1].phase.value == "uncertain_check"
+
+
+@pytest.mark.parametrize("update", [False, True], ids=["add", "update"])
+def test_multiple_candidates_in_fresh_snapshot_stop_before_mutation(
+    tmp_path: Path, update: bool
+) -> None:
+    spec, target, bindings, challenge, items, desired = _budget_inputs(tmp_path, update=update)
+    first = items[0] if update else desired
+    page = prewrite_page(
+        [first, {**first, "id": "fixtureothercandidate"}], summary=target.expected_summary
+    )
+    client = _Client(list_queue=[page])
+    result = run_test_calendar_write(spec, target, client, challenge, **bindings)
+    assert result.state is ExecutionState.FAILED
+    assert result.safe_findings == ("test_write_snapshot_hash_mismatch",)
+    assert result.mutation_attempt_count == result.mutation_retry_count == 0
+    assert [e.phase.value for e in result.journal.entries] == ["preflight"]
+    assert [method for method, _ in client.calls] == ["list"]
+
+
+@pytest.mark.parametrize(
+    ("case", "before", "tokens", "duplicate"),
+    [
+        ("two-pages", 7, [None, "more"], True),
+        ("retry", 6, [None, "more", "more"], True),
+        ("same-id", 8, [None], True),
+        ("foreign-uid", 1, [None], True),
+        ("missing-id", 1, [None], True),
+        ("non-mapping", 1, [None], False),
+        ("later-failure", 1, [None, "more"], False),
+        ("cycle", 1, [None, "more"], False),
+        ("budget", 8, [None], False),
+    ],
+)
+def test_import_recovery_requires_complete_pagination(
+    tmp_path: Path, case: str, before: int, tokens: list[str | None], duplicate: bool
+) -> None:
+    spec, target, bindings, challenge, _, first = _budget_inputs(tmp_path, update=False)
+    other = {**first, "id": "synthetic-other"}
+    pair = [first, other]
+
+    def page(rows, token=None):
+        return prewrite_page(rows, next_page_token=token, summary=target.expected_summary)
+
+    replies = {
+        "two-pages": [page([first], "more"), page([other])],
+        "retry": [page([first], "more"), _retryable("events.list"), page([other])],
+        "same-id": [page([first, first])],
+        "foreign-uid": [page([first, {**other, "iCalUID": "other.invalid"}])],
+        "missing-id": [page([first, {k: v for k, v in other.items() if k != "id"}])],
+        "non-mapping": [page([*pair, None])],
+        "later-failure": [page(pair, "more"), ValueError("SYNTHETIC_PAGE_FAILURE")],
+        "cycle": [page(pair, "more"), page([], "more")],
+        "budget": [page(pair, "more")],
+    }
+    preflight = [page([], f"p{i}") for i in range(before - 1)]
+    client = _Client(
+        list_queue=[*preflight, page([]), *replies[case]],
+        import_queue=[_retryable("events.import")],
+    )
+    result = run_test_calendar_write(
+        spec, target, client, challenge, **bindings, sleep=lambda _: None, jitter=lambda _: 0.0
+    )
+    methods = ["list"] * before + ["import"] + ["list"] * len(tokens)
+    assert [name for name, _ in client.calls] == methods
+    assert [args for _, args in client.calls[before + 1 :]] == [
+        {"ical_uid": spec.operation.desired_state.ical_uid, "page_token": token} for token in tokens
+    ]
+    assert len(client.calls) <= 10 and not client.list_queue
+    counts = [e.api_call_count for e in result.journal.entries]
+    assert counts == [before, before + 1, len(client.calls)]
+    _assert_recovery_result(
+        tmp_path,
+        result,
+        api_calls=len(client.calls),
+        recovered=False,
+        duplicate=duplicate,
+        read_retries=int(case == "retry"),
+    )
+
+
+@pytest.mark.parametrize("stage", ["_append", "_final_result"])
+def test_duplicate_recovery_does_not_absorb_internal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    import tridentine_calendar_google_sync.test_write_transport as transport
+
+    spec, target, bindings, challenge, _, desired = _budget_inputs(tmp_path, update=False)
+    client = _Client(
+        list_queue=[prewrite_page(), prewrite_page([desired, desired])],
+        import_queue=[_retryable("events.import")],
+    )
+    original = getattr(transport, stage)
+    failures = []
+
+    def fail_once(*args, **kwargs):
+        if not failures and (
+            stage == "_final_result" or kwargs.get("code") == "duplicate_identity"
+        ):
+            failures.append(stage)
+            raise RuntimeError("synthetic integrity failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(transport, stage, fail_once)
+    with pytest.raises(RuntimeError, match="synthetic integrity failure"):
+        run_test_calendar_write(spec, target, client, challenge, **bindings)
+    assert failures == [stage]
+    assert [name for name, _ in client.calls] == ["list", "import", "list"]
+
+
+def test_duplicate_code_without_a_completed_lookup_is_not_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tridentine_calendar_google_sync.test_write_transport as transport
+
+    spec, target, bindings, challenge, _, desired = _budget_inputs(tmp_path, update=False)
+    page = prewrite_page([desired, desired])
+    client = _Client(
+        list_queue=[prewrite_page(), page],
+        import_queue=[_retryable("events.import")],
+    )
+    original = transport._validate_page_metadata
+    previous = TransportError("duplicate_identity", "SYNTHETIC_UNRELATED_ERROR")
+
+    def reject_page(target, current, expected):
+        if current is page:
+            raise previous
+        return original(target, current, expected)
+
+    monkeypatch.setattr(transport, "_validate_page_metadata", reject_page)
+    result = run_test_calendar_write(spec, target, client, challenge, **bindings)
+    assert previous.__traceback__ is not None
+    _assert_recovery_result(tmp_path, result, api_calls=3, recovered=False)
 
 
 def _write_schema(kind: str, version: int) -> Draft202012Validator:

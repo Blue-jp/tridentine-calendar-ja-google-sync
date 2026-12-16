@@ -9,11 +9,13 @@ import jsonschema
 import pytest
 from conftest import REPOSITORY_ROOT
 from phase5a1_helpers import prewrite_page
+from test_test_write_journal_phase5a import _duplicate_v1_journal
 from test_test_write_journal_phase5a import _run_spec as journal_run_spec
 from test_test_write_run_spec_phase5a import _add_run_spec
 from test_test_write_transport_phase5a import _budget_inputs, _Client, _prepare, _raw_event, _run
 
 from tridentine_calendar_google_sync.google_errors import SafeGoogleError
+from tridentine_calendar_google_sync.sensitive_paths import atomic_write_private_text
 from tridentine_calendar_google_sync.test_write_journal import (
     TestWriteJournalEntryStatus as EntryStatus,
 )
@@ -56,6 +58,12 @@ from tridentine_calendar_google_sync.test_write_run_spec_io import (
     parse_test_write_run_spec_bytes,
     render_test_write_run_spec_json,
     write_test_write_run_spec,
+)
+from tridentine_calendar_google_sync.test_write_transport import (
+    TestWriteExecutionResult as ExecutionResult,
+)
+from tridentine_calendar_google_sync.test_write_transport import (
+    TestWriteExecutionState as ExecutionState,
 )
 from tridentine_calendar_google_sync.test_write_transport import (
     TestWriteTransportError as TransportError,
@@ -334,7 +342,13 @@ def test_report_verification_binds_versions_and_semantics_even_when_rehashed(
     v2 = build_test_write_json_report(stopped)
     verify_test_write_json_report(v1, normal.journal)
     verify_test_write_json_report(v2, stopped.journal)
-    for document, wrong_journal in ((v1, stopped.journal), (v2, normal.journal)):
+    duplicate = _duplicate_result()
+    for document, wrong_journal in (
+        (v1, stopped.journal),
+        (v2, normal.journal),
+        (v2, duplicate.journal),
+        (build_test_write_json_report(duplicate), stopped.journal),
+    ):
         with pytest.raises(TransportError):
             verify_test_write_json_report(document, wrong_journal)
 
@@ -452,3 +466,126 @@ def test_target_schema_is_closed_and_accepts_only_synthetic_private_document() -
     document["unexpected"] = "rejected"
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(document, schema)
+
+
+def _duplicate_result(*, legacy=False):
+    journal = _duplicate_v1_journal(legacy=legacy)
+    result = ExecutionResult(
+        schema_version="1.0",
+        result_type="test-calendar-write-result-v1",
+        live_test_write=True,
+        test_only=True,
+        production_locked=True,
+        target_safe_ref=journal.target_safe_ref,
+        run_spec_ref=journal.run_spec_ref,
+        source_ref=journal.source_ref,
+        operation=journal.operation,
+        state=ExecutionState(journal.state.value),
+        success=False,
+        stopped=True,
+        read_back_verified=False,
+        recovered_after_uncertain=False,
+        api_call_count=journal.api_call_count,
+        read_retry_count=journal.read_retry_count,
+        mutation_attempt_count=1,
+        mutation_retry_count=0,
+        safe_findings=("duplicate_identity",),
+        journal=journal,
+        result_content_hash="0" * 64,
+    )
+    return result.model_copy(
+        update={"result_content_hash": calculate_test_write_execution_result_hash(result)}
+    )
+
+
+def test_duplicate_v1_evidence_round_trip_preserves_old_and_new_outcomes(tmp_path):
+    pairs = []
+    for legacy, state in ((True, "failed"), (False, "uncertain")):
+        result = _duplicate_result(legacy=legacy)
+        path = tmp_path / f"{state}.journal.json"
+        write_test_write_journal(result.journal, path)
+        journal = load_test_write_journal(path)
+        assert journal == result.journal and journal.state.value == state
+        assert journal.entries[-1].status.value == state
+        assert journal.entries[-1].safe_error_code == "duplicate_identity"
+        assert path.read_text("utf-8") == render_test_write_journal_json(journal)
+        jsonschema.validate(journal_data(journal), _schema("test-write-journal-v1.schema.json"))
+        path = tmp_path / f"{state}.report.json"
+        atomic_write_private_text(path, render_test_write_json_report(result), overwrite=False)
+        report = json.loads(path.read_bytes())
+        jsonschema.validate(report, _schema("test-write-report-v1.schema.json"))
+        verify_test_write_json_report(report, journal)
+        assert report["state"] == state and report["safe_findings"] == ["duplicate_identity"]
+        assert report["success"] is report["read_back_verified"] is False
+        assert report["recovered_after_uncertain"] is False and report["stopped"] is True
+        assert (report["mutation_attempt_count"], report["mutation_retry_count"]) == (1, 0)
+        text = render_test_write_text_report(result)
+        assert f"state: {state}\n" in text and "safe findings: duplicate_identity\n" in text
+        pairs.append((journal, report))
+
+    (old, old_report), (new, new_report) = pairs
+    other_run = _duplicate_v1_journal(run_ref="R-555555555555")
+    for report, journal in ((old_report, new), (new_report, old), (new_report, other_run)):
+        with pytest.raises(TransportError):
+            verify_test_write_json_report(report, journal)
+
+
+def _rehash_v1_report(fields):
+    data = {k: v for k, v in fields.items() if k != "report_content_hash"}
+    canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    data["report_content_hash"] = hashlib.sha256(
+        b"tridentine-calendar-google-sync:test-write-report:v1\x00" + canonical
+    ).hexdigest()
+    return data
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("success", True),
+        ("success", 0),
+        ("stopped", False),
+        ("stopped", 1),
+        ("read_back_verified", True),
+        ("recovered_after_uncertain", True),
+        ("mutation_attempt_count", True),
+        ("mutation_retry_count", False),
+        ("mutation_retry_count", 1),
+        ("api_call_count", 5),
+        ("read_retry_count", 0),
+        ("test_only", False),
+        ("production_locked", 1),
+        ("live_test_write", False),
+        ("safe_findings", ("write_outcome_uncertain",)),
+        ("safe_findings", ("write_outcome_uncertain", "duplicate_identity")),
+        ("state", ExecutionState.FAILED),
+    ],
+)
+def test_duplicate_uncertain_rejects_rehashed_result_and_report(field, value):
+    result = _duplicate_result()
+    forged = result.model_copy(update={field: value})
+    digest = calculate_test_write_execution_result_hash(forged)
+    forged = forged.model_copy(update={"result_content_hash": digest})
+    with pytest.raises(TransportError) as rejected:
+        verify_test_write_execution_result(forged)
+    assert rejected.value.code != "test_write_result_hash_mismatch"
+    assert rejected.value.__context__ is rejected.value.__cause__ is None
+    with pytest.raises(TransportError):
+        build_test_write_json_report(forged)
+
+    report = build_test_write_json_report(result)
+    assert _rehash_v1_report(report) == report
+    fields = {**report, field: value, "result_hash": digest}
+    tampered = json.loads(json.dumps(_rehash_v1_report(fields)))
+    with pytest.raises(TransportError):
+        verify_test_write_json_report(tampered, result.journal)
+
+
+def test_duplicate_uncertain_report_rejects_missing_default_fields():
+    result = _duplicate_result()
+    report = build_test_write_json_report(result)
+    for field in ("test_only", "production_locked", "live_test_write", "mutation_retry_count"):
+        fields = dict(report)
+        del fields[field]
+        with pytest.raises(TransportError):
+            verify_test_write_json_report(_rehash_v1_report(fields), result.journal)

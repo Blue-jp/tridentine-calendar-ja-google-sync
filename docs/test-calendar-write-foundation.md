@@ -209,7 +209,7 @@ Other transport errors, HTTP statuses (including 403, 429 and 500) and decode
 exceptions without the required evidence keep their existing handling. A
 string-keyed import response without a usable event ID follows the v2 stop below.
 
-For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag. Multiple matches stop the run as `FAILED` with `duplicate_identity`.
+For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag.
 
 For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. A 412 on the verification GET is a read-back failure.
 
@@ -218,6 +218,33 @@ The observation cannot establish which request applied the change or how many
 changes occurred.
 
 Every successful mutation requires post-write read-back. A mismatch stops the run. The tool performs no automatic delete, rollback, reapply, or batch operation.
+
+### Multiple candidates after an uncertain import
+
+For both normal and Bootstrap ADD, a completed recovery lookup returning two
+or more rows stops the run as `UNCERTAIN`. The v1 journal retains
+`write_outcome_uncertain` on `MUTATION/UNCERTAIN` and records
+`duplicate_identity` on `UNCERTAIN_CHECK/UNCERTAIN`. The result and report
+retain that single terminal diagnostic. There is one mutation attempt, no
+mutation retry and no verified read-back or recovery.
+
+The diagnostic means the lookup could not establish a unique candidate. It
+counts returned mappings across all pages, including repeated IDs, rows with
+a different UID and rows missing an ID. It cannot prove separate events
+exist, who caused the ambiguity or how many changes took effect. The runner
+never selects one row from several. Invalid page structure, a later read
+failure, a token cycle or an exhausted budget prevents the lookup from
+completing. In those cases the terminal code remains `write_outcome_uncertain`
+even if earlier pages contained multiple rows. Preflight guards, PATCH and
+acknowledged writes keep their existing behavior.
+
+Update readers before enabling writers that emit this v1 combination.
+Earlier Python verifiers reject it even though the v1 JSON fields and hash
+domains are unchanged. Updated readers still accept legacy v1 duplicate
+stops recorded as `FAILED` and preserve their original state and hashes.
+Do not rewrite those records or infer that the import failed to take effect.
+There is no automatic resend. Reconcile the calendar before considering
+another attempt.
 
 ### Acknowledged import without an event ID
 

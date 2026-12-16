@@ -9,7 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, ValidationInfo, model_validator
 
 from tridentine_calendar_google_sync.apply_policy import PRODUCTION_TARGET_REFERENCE
 from tridentine_calendar_google_sync.baseline_models import TrustedBaseline
@@ -183,6 +183,44 @@ class TestWriteJournal(StrictFrozenModel):
     rollback_available: Literal[False] = False
     journal_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_duplicate_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        # A before validator materializes JSON arrays as lists even in strict mode.
+        # Preserve JSON tuple decoding without accepting lists from Python callers.
+        if (
+            info.mode == "json"
+            and isinstance(value, dict)
+            and isinstance(value.get("entries"), list)
+        ):
+            value = {**value, "entries": tuple(value["entries"])}
+        if not isinstance(value, dict) or value.get("state") != TestWriteJournalState.UNCERTAIN:
+            return value
+        entries = value.get("entries")
+        if not isinstance(entries, (list, tuple)):
+            return value
+        rows = [vars(e) if isinstance(e, TestWriteJournalEntry) else e for e in entries]
+        if not any(
+            isinstance(e, dict) and e.get("safe_error_code") == "duplicate_identity" for e in rows
+        ):
+            return value
+        if (
+            not cls.model_fields.keys() <= value.keys()
+            or type(value["mutation_retry_count"]) is not int
+            or value["test_only"] is not True
+            or value["live_test_write"] is not True
+            or value["production_locked"] is not True
+            or value["rollback_available"] is not False
+            or any(
+                not isinstance(e, dict)
+                or not TestWriteJournalEntry.model_fields.keys() <= e.keys()
+                or type(e["mutation_retry_count"]) is not int
+                for e in rows
+            )
+        ):
+            raise ValueError("Invalid duplicate recovery fields")
+        return value
+
     @model_validator(mode="after")
     def aggregate_shape(self) -> Self:
         if self.target_safe_ref == PRODUCTION_TARGET_REFERENCE:
@@ -282,6 +320,42 @@ def _verify_missing_identity_stop(journal: TestWriteJournal) -> None:
         )
     ):
         raise invalid
+
+
+def _has_duplicate_recovery(journal: TestWriteJournal) -> bool:
+    # Check the diagnostic independent of the operation or the expected shape.
+    # A copied model may contain a plain string instead of the state enum.
+    if journal.state != TestWriteJournalState.UNCERTAIN:
+        return False
+    if type(journal.entries) is not tuple or not all(
+        isinstance(entry, TestWriteJournalEntry) for entry in journal.entries
+    ):
+        raise TestWriteJournalError(
+            "test_write_journal_uncertain_mismatch", "Invalid uncertain journal entries"
+        )
+    return any(entry.safe_error_code == "duplicate_identity" for entry in journal.entries)
+
+
+def _verify_duplicate_recovery(journal: TestWriteJournal) -> None:
+    """Only the three-entry uncertain ADD shape can carry this terminal diagnosis."""
+    preflight, mutation, stop = journal.entries
+    n, m = preflight.api_call_count, stop.api_call_count
+    r, s = preflight.read_retry_count, stop.read_retry_count
+    if (
+        journal.operation is not TestWriteOperationKind.ADD
+        or preflight.safe_error_code is not None
+        or mutation.safe_error_code != "write_outcome_uncertain"
+        or stop.safe_error_code != "duplicate_identity"
+        or not 1 <= n <= 8
+        or mutation.api_call_count != n + 1
+        or not n + 2 <= m <= 10
+        or not 0 <= r < n
+        or mutation.read_retry_count != r
+        or not 0 <= s - r <= m - n - 2
+    ):
+        raise TestWriteJournalError(
+            "test_write_journal_uncertain_mismatch", "Invalid duplicate recovery journal"
+        )
 
 
 def _verify_test_write_journal_semantics(journal: TestWriteJournal) -> None:
@@ -414,7 +488,9 @@ def _verify_test_write_journal_semantics(journal: TestWriteJournal) -> None:
             )
     elif journal.state is TestWriteJournalState.UNCERTAIN:
         final = journal.entries[-1]
-        if final.safe_error_code != "write_outcome_uncertain":
+        if _has_duplicate_recovery(journal):
+            _verify_duplicate_recovery(journal)
+        elif final.safe_error_code != "write_outcome_uncertain":
             raise TestWriteJournalError(
                 "test_write_journal_uncertain_mismatch",
                 "Uncertain Test write journal verification failed",
@@ -675,6 +751,19 @@ def verify_test_write_journal(journal: TestWriteJournal) -> None:
                 "test_write_journal_identity_stop_invalid", "Invalid missing-identity stop journal"
             ) from None
         _require_exact_v2_fields(original, checked)
+    elif _has_duplicate_recovery(journal):
+        # Rebuild copied entries from their Python values, before serialization
+        # can normalize a type. The model validator checks semantics, not hashes.
+        fields = dict(vars(journal))
+        fields["entries"] = tuple(vars(entry) for entry in journal.entries)
+        try:
+            validated = TestWriteJournal.model_validate(fields, strict=True)
+        except ValidationError:
+            validated = None
+        if validated is None:
+            raise TestWriteJournalError(
+                "test_write_journal_uncertain_mismatch", "Invalid duplicate recovery journal"
+            )
     else:
         _verify_test_write_journal_semantics(journal)
     if journal.target_safe_ref == PRODUCTION_TARGET_REFERENCE:
@@ -818,7 +907,7 @@ def parse_test_write_journal_bytes(raw_bytes: bytes) -> TestWriteJournal:
         raw_entries = normalized.get("entries")
         if not isinstance(raw_entries, list):
             raise TypeError
-        entries: list[TestWriteJournalEntry] = []
+        entries: list[dict[str, Any]] = []
         for raw_entry in raw_entries:
             if not isinstance(raw_entry, dict):
                 raise TypeError
@@ -826,7 +915,9 @@ def parse_test_write_journal_bytes(raw_bytes: bytes) -> TestWriteJournal:
             item["operation"] = TestWriteOperationKind(item["operation"])
             item["phase"] = TestWriteJournalPhase(item["phase"])
             item["status"] = TestWriteJournalEntryStatus(item["status"])
-            entries.append(TestWriteJournalEntry.model_validate(item, strict=True))
+            # Let the enclosing strict model validate the entries together: the
+            # duplicate case needs the original fields before defaults are applied.
+            entries.append(item)
         normalized["entries"] = tuple(entries)
         journal = TestWriteJournal.model_validate(normalized, strict=True)
         if journal.schema_version == "2.0":

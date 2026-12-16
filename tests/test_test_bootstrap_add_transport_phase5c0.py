@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 from phase5a1_helpers import prewrite_page
 from phase5c0_helpers import BootstrapBundle, build_bootstrap_bundle
-from test_test_write_transport_phase5a import _Client, _raw_event, _retryable
+from test_test_write_transport_phase5a import (
+    _assert_recovery_result,
+    _Client,
+    _raw_event,
+    _retryable,
+)
 
 from tridentine_calendar_google_sync.test_bootstrap_approval import (
     test_bootstrap_add_approval_challenge as approval_challenge,
@@ -195,6 +200,10 @@ def test_uncertain_import_nonexact_lookup_stops_without_second_import(
 
     result = _run(bundle, run_spec, client, challenge)
 
+    assert result.state is ExecutionState.UNCERTAIN
+    _assert_recovery_result(
+        tmp_path, result, api_calls=3, recovered=False, duplicate=len(matches) > 1
+    )
     assert result.success is False
     assert result.stopped is True
     assert result.mutation_retry_count == 0
