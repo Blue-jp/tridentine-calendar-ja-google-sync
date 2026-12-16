@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import date as Date
 from functools import partial
-from http.client import BadStatusLine, HTTPException, ResponseNotReady
+from http.client import BadStatusLine, HTTPException, HTTPResponse, IncompleteRead, ResponseNotReady
 from types import CodeType
 from typing import Any, Protocol, TypeGuard, cast
 
@@ -109,6 +109,37 @@ class _InterruptedSend(Exception):
     """Escape httplib2's retry handlers without exposing the original error."""
 
 
+def _raised_during_body_processing(error: Exception, httplib2: Any) -> bool:
+    """Require the pinned HTTP reader or decoder to have raised this exception here."""
+    # Skip our catch site. A re-raised error has an older traceback tail.
+    trace = error.__traceback__
+    request = trace.tb_next if trace is not None else None
+    request_code = getattr(httplib2.Http._conn_request, "__code__", None)
+    if request is None or request.tb_frame.f_code is not request_code:
+        return False
+    body = request.tb_next
+    if body is None:
+        return False
+    if type(error) is IncompleteRead:
+        origin = body.tb_next
+        return (
+            body.tb_frame.f_code is getattr(HTTPResponse.read, "__code__", None)
+            and origin is not None
+            and origin.tb_next is None
+            and any(
+                origin.tb_frame.f_code
+                is getattr(getattr(HTTPResponse, name, None), "__code__", None)
+                for name in ("_safe_read", "_read_chunked")
+            )
+        )
+    decoder = getattr(httplib2, "_decompressContent", None)
+    return (
+        type(error) is httplib2.FailedToDecompressContent
+        and body.tb_frame.f_code is getattr(decoder, "__code__", None)
+        and body.tb_next is None
+    )
+
+
 @contextmanager
 def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     """Own one Calendar transport. The shared read and refresh transport stays intact."""
@@ -140,6 +171,8 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         lost = _InterruptedSend()
 
         class Connection(httplib2.HTTPSConnectionWithTimeout):  # type: ignore[misc]
+            body_status: int | None = None
+
             def request(self, verb: str, *args: Any, **kwargs: Any) -> None:
                 nonlocal claimed
                 if claimed or verb != method:
@@ -157,17 +190,36 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
 
             def getresponse(self) -> Any:
                 try:
-                    return super().getresponse()
+                    response = super().getresponse()
                 except (BadStatusLine, ResponseNotReady, ConnectionError, TimeoutError):
                     # Includes RemoteDisconnected. Stop before httplib2 reconnects.
                     raise lost from None
+                # Headers identify a possible success, never a completed refusal.
+                self.body_status = response.status if type(response) is HTTPResponse else None
+                return response
 
         class MutationHttp(httplib2.Http):  # type: ignore[misc]
             def _conn_request(
                 self, conn: Any, request_uri: str, verb: str, body: Any, headers: Any
             ) -> tuple[Any, bytes]:
                 nonlocal rejection
-                response, content = super()._conn_request(conn, request_uri, verb, body, headers)
+                try:
+                    response, content = super()._conn_request(
+                        conn, request_uri, verb, body, headers
+                    )
+                except (IncompleteRead, httplib2.FailedToDecompressContent) as exc:
+                    if (
+                        type(conn) is Connection
+                        and claimed
+                        and started
+                        and verb == method
+                        and conn.body_status is not None
+                        and 200 <= conn.body_status < 300
+                        and conn.body_status != 204
+                        and _raised_during_body_processing(exc, httplib2)
+                    ):
+                        raise lost from None
+                    raise
                 # The body has been read and decompressed. Challenge parsing and
                 # SDK callbacks/error decoding can still fail or change the status.
                 if (

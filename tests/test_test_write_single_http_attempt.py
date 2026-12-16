@@ -6,8 +6,9 @@ import gzip
 import io
 import json
 import traceback
+import zlib
 from collections import Counter
-from http.client import HTTPConnection, ResponseNotReady
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead, ResponseNotReady
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -88,6 +89,8 @@ class _Socket:
         if self.connection.host == _AUTH_HOST:
             assert method == "POST"
             self.wire.auth += 1
+            if self.wire.case in {"refresh-cut", "refresh-gzip"}:
+                return io.BytesIO(_broken_body(200, self.wire.case.removeprefix("refresh-")))
             return io.BytesIO(_reply(self.wire.auth_status))
         if method == "GET":
             self.wire.reads += 1
@@ -98,6 +101,7 @@ class _Socket:
             assert headers[b"if-match"].decode() == self.wire.spec.operation.expected_etag
             assert parse_qs(urlsplit(path).query)["sendUpdates"] == ["none"]
             assert set(json.loads(body)) == {"description"}
+        self.wire.payload = json.loads(body)
         self.wire.completed += 1
         return io.BytesIO(self.wire.mutate())
 
@@ -119,6 +123,7 @@ class _Wire:
         self.callback = None
         self.classified = []
         self.sdk_errors = []
+        self.body_errors = []
         self.last_error = None
         self.mutation_sockets = []
         self.requests = []
@@ -212,10 +217,6 @@ class _Wire:
             return _reply(int(case[-3:]), headers="Location: https://redirect.invalid/\r\n")
         if case in {"400", "403", "412"}:
             return _reply(int(case))
-        if case == "cut":
-            return _reply(data=_PRIVATE.encode(), missing=1)
-        if case == "gzip":
-            return _reply(headers="Content-Encoding: gzip\r\n", data=b"\xff\xff")
         if case == "no-id":
             return _reply()
         if case == "decode":
@@ -357,6 +358,10 @@ def _setup(tmp_path, monkeypatch, update, case):
                     return execute(req, *args, **kw)
                 except Exception as exc:
                     wire.sdk_errors.append(type(exc).__name__)
+                    if isinstance(
+                        exc.__context__, (IncompleteRead, httplib2.FailedToDecompressContent)
+                    ):
+                        wire.body_errors.append(exc.__context__)
                     raise
         return execute(req, *args, **kw)
 
@@ -492,12 +497,16 @@ def test_sent_without_usable_response(tmp_path, monkeypatch, update, case):
         ("redirect-303", "unknown"),
         ("redirect-307", "unknown"),
         ("redirect-308", "unknown"),
-        ("cut", "unknown"),
-        ("gzip", "unknown"),
+        ("cut-403", "unknown"),
+        ("gzip-429", "unknown"),
+        ("cut-500", "unknown"),
     ],
 )
 def test_rejection_or_unclassified_body_error(tmp_path, monkeypatch, update, case, code):
     wire = _setup(tmp_path, monkeypatch, update, case)
+    if case.startswith(("cut-", "gzip-")):
+        kind, status = case.split("-")
+        wire.mutate = lambda: _broken_body(int(status), kind)
     result = wire.execute()
     wire.check(result)
     assert result.safe_findings == (code,)
@@ -715,14 +724,271 @@ def test_import_refusal_before_duplicate_lookup(tmp_path, monkeypatch, status, r
     _assert_refusal(tmp_path, wire, status)
 
 
+def _broken_body(status, kind):
+    marker = _PRIVATE.encode()
+    if kind == "cut":
+        return _reply(status, data=marker, missing=1)
+    if kind == "chunked":
+        return (
+            f"HTTP/1.1 {status} Synthetic\r\nTransfer-Encoding: chunked\r\n\r\n"
+            f"{len(marker) + 1:x}\r\n"
+        ).encode() + marker
+    return _reply(status, headers=f"Content-Encoding: {kind}\r\n", data=b"\xff\xff" + marker)
+
+
+class _BodyService:
+    """Apply the complete request (or a competing write) before damaging the reply."""
+
+    def __init__(self, wire, kind, *, status=200, outcome="applied"):
+        self.wire = wire
+        self.kind = kind
+        self.status = status
+        self.outcome = outcome
+        self.events = list(wire.items)
+        self.applied = 0
+        self.preflight = wire.read
+        wire.mutate = self.mutate
+        wire.read = self.read
+
+    def mutate(self):
+        wire = self.wire
+        assert wire.completed == 1
+        if self.outcome == "other":
+            self.events = [{**wire.desired, "etag": "other-version"}]
+        elif self.outcome != "unchanged":
+            previous = self.events[0] if self.events else {"id": wire.desired["id"]}
+            event = {**previous, **wire.payload, "etag": "new-version"}
+            self.events = [event]
+            self.applied += 1
+        if self.status in (401, 412):
+            return _reply(self.status)
+        return _broken_body(self.status, self.kind)
+
+    def read(self, path):
+        wire = self.wire
+        if not wire.completed:
+            return self.preflight(path)
+        wire.final_get += 1
+        if self.outcome == "read-failed":
+            return _reply(403)
+        rows = [dict(event) for event in self.events]
+        if self.outcome == "duplicate":
+            rows.append({**rows[0], "id": "second"})
+        if self.outcome == "mismatch":
+            rows[0]["summary"] = "different"
+        if self.outcome == "wrong-id":
+            rows[0]["id"] = "different"
+        if self.outcome.startswith("missing-"):
+            del rows[0][self.outcome.removeprefix("missing-")]
+        if self.outcome.startswith("empty-"):
+            rows[0][self.outcome.removeprefix("empty-")] = ""
+        if wire.method == "POST":
+            assert parse_qs(urlsplit(path).query)["iCalUID"] == [
+                wire.spec.operation.desired_state.ical_uid
+            ]
+            return _reply(value=prewrite_page(rows, summary=wire.target.expected_summary))
+        assert urlsplit(path).path.endswith("/" + wire.spec.operation.google_event_id)
+        return _reply(value=rows[0])
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "outcome"),
+    [
+        (200, "cut", "applied"),
+        (200, "gzip", "applied"),
+        (201, "chunked", "applied"),
+        (202, "deflate", "applied"),
+        (299, "zlib", "applied"),
+        (200, "cut", "unchanged"),
+        (200, "gzip", "unchanged"),
+        (200, "cut", "other"),
+        (200, "gzip", "missing-etag"),
+        (200, "cut", "empty-etag"),
+        (200, "gzip", "mismatch"),
+        (200, "cut", "read-failed"),
+    ],
+)
+def test_success_body_failure(tmp_path, monkeypatch, update, status, kind, outcome):
+    case = "budget-body" if outcome == "applied" else "normal"
+    wire = _setup(tmp_path, monkeypatch, update, case)
+    service = _BodyService(wire, kind, status=status, outcome=outcome)
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == int(outcome not in {"other", "unchanged"})
+    expected_error = "IncompleteRead" if kind in {"cut", "chunked"} else "FailedToDecompressContent"
+    assert [type(error).__name__ for error in wire.body_errors] == [expected_error]
+    assert wire.final_get == 1 and wire.order[-1] == ("get" if update else "uid")
+    assert result.api_call_count == (10 if case == "budget-body" else 3 + int(update))
+    assert type(wire.last_error) is _MutationDeliveryUnknown
+    operation = "events.patch" if update else "events.import"
+    assert wire.classified == [(None, "transport_error", False, 1, operation)]
+    _assert_detached(wire.last_error)
+    mutation, check = result.journal.entries[-2:]
+    assert (mutation.phase.value, mutation.status.value) == ("mutation", "uncertain")
+    assert check.phase.value == "uncertain_check"
+    # A matching observation cannot establish which writer made the change.
+    recovered = outcome in {"applied", "other"}
+    assert check.status.value == ("recovered" if recovered else "uncertain")
+    assert result.read_back_verified is result.recovered_after_uncertain is recovered
+    assert result.success is recovered
+    assert result.state.value == ("succeeded" if recovered else "uncertain")
+    assert result.safe_findings == (() if recovered else ("write_outcome_uncertain",))
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("update", "outcome"),
+    [(False, "missing-id"), (False, "empty-id"), (False, "duplicate"), (True, "wrong-id")],
+)
+def test_body_failure_identity_evidence(tmp_path, monkeypatch, update, outcome):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "gzip", outcome=outcome)
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == wire.final_get == 1
+    assert result.journal.entries[1].status.value == "uncertain"
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    duplicate = outcome == "duplicate"
+    assert result.state.value == ("failed" if duplicate else "uncertain")
+    reason = "duplicate_identity" if duplicate else "write_outcome_uncertain"
+    assert result.safe_findings == (reason,)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_refusal_after_competing_write(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "unused", status=status, outcome="other")
+    _assert_refusal(tmp_path, wire, status)
+    assert service.applied == 0 and service.events[0]["etag"] == "other-version"
+
+
+@pytest.mark.parametrize("kind", ["gzip", "deflate", "zlib", "no-content"])
+def test_intact_body_is_not_recovery(tmp_path, monkeypatch, update, kind):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    if kind == "no-content":
+        wire.mutate = lambda: _reply(204, data=b"")
+    else:
+        compress = gzip.compress if kind == "gzip" else zlib.compress
+        data = compress(json.dumps(wire.desired).encode())
+        wire.mutate = lambda: _reply(headers=f"Content-Encoding: {kind}\r\n", data=data)
+    result = wire.execute()
+    wire.check(result)
+    assert not result.recovered_after_uncertain
+    assert result.journal.entries[1].status.value == "succeeded"
+    if not update and kind == "no-content":
+        assert result.schema_version == "2.0" and wire.final_get == 0
+        assert result.safe_findings == ("test_write_read_back_identity_missing",)
+    else:
+        assert result.success and wire.final_get == 1 and wire.order[-1] == "get"
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("kind", ["cut", "gzip"])
+@pytest.mark.parametrize("stage", ["before", "refresh", "read", "callback", "postproc"])
+def test_unrelated_body_failure(tmp_path, monkeypatch, stage, kind):
+    import httplib2
+    from googleapiclient.model import JsonModel
+
+    wire = _setup(tmp_path, monkeypatch, stage in {"before", "postproc"}, "normal")
+    # The exception carries plausible metadata, but it isn't this response's body failure.
+    foreign = httplib2.Response({"status": "200"})
+    error = (
+        IncompleteRead(_PRIVATE.encode())
+        if kind == "cut"
+        else httplib2.FailedToDecompressContent(_PRIVATE, foreign, _PRIVATE.encode())
+    )
+    error.status = 200
+    error.response = foreign
+    seen = []
+
+    def fail(*args):
+        seen.append(stage)
+        raise error
+
+    if stage == "before":
+        original = wire.credentials.before_request
+
+        def before(request, method, url, headers):
+            if method == wire.method:
+                fail()
+            return original(request, method, url, headers)
+
+        monkeypatch.setattr(wire.credentials, "before_request", before)
+    elif stage == "refresh":
+        wire.case = "refresh-" + kind
+    elif stage == "read":
+        read = wire.read
+
+        def read_back(path):
+            if wire.completed:
+                wire.final_get += 1
+                return _broken_body(200, kind)
+            return read(path)
+
+        wire.read = read_back
+    elif stage == "callback":
+        wire.callback = fail
+    else:
+        deserialize = JsonModel.deserialize
+
+        def postproc(model, content):
+            if wire.completed:
+                fail()
+            return deserialize(model, content)
+
+        monkeypatch.setattr(JsonModel, "deserialize", postproc)
+
+    result = wire.execute()
+    sent = stage not in {"before", "refresh"}
+    assert seen == ([] if stage in {"refresh", "read"} else [stage])
+    assert wire.auth == int(stage == "refresh")
+    assert wire.completed == wire.started == result.mutation_attempt_count == int(sent)
+    assert result.mutation_retry_count == wire.reconnects == 0
+    assert wire.final_get == int(stage == "read")
+    assert result.state.value == "failed" and not result.recovered_after_uncertain
+    phase = "read_back" if stage == "read" else "mutation" if sent else "preflight"
+    assert result.journal.entries[-1].phase.value == phase
+    if stage != "read":
+        assert type(wire.last_error) is (SafeGoogleError if sent else ClientError)
+        _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("kind", ["cut", "gzip"])
+def test_prior_body_error_during_another_response(tmp_path, monkeypatch, kind):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    send = wire.mutate
+    wire.mutate = lambda: _broken_body(200, kind)
+    assert wire.execute().recovered_after_uncertain
+    prior = wire.body_errors.pop()
+    expected = "IncompleteRead" if kind == "cut" else "FailedToDecompressContent"
+    assert type(prior).__name__ == expected
+    wire.started = wire.completed = wire.reads = wire.final_get = 0
+    wire.mutate = send
+    read = HTTPResponse.read
+
+    def unrelated_read(response, *args):
+        if wire.completed:
+            assert response.status == 200
+            raise prior
+        return read(response, *args)
+
+    monkeypatch.setattr(HTTPResponse, "read", unrelated_read)
+    result = wire.execute()
+    assert result.state.value == "failed" and result.safe_findings == ("unknown",)
+    assert wire.started == wire.completed == result.mutation_attempt_count == 1
+    assert wire.final_get == result.mutation_retry_count == 0
+    assert type(wire.last_error) is SafeGoogleError
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
 @pytest.mark.parametrize("status", [401, 412])
 @pytest.mark.parametrize("failure", ["cut", "gzip"])
 def test_incomplete_rejection_is_not_confirmed(tmp_path, monkeypatch, update, status, failure):
     wire = _setup(tmp_path, monkeypatch, update, "normal")
-    if failure == "cut":
-        wire.mutate = lambda: _reply(status, data=_PRIVATE.encode(), missing=1)
-    else:
-        wire.mutate = lambda: _reply(status, headers="Content-Encoding: gzip\r\n", data=b"\xff\xff")
+    wire.mutate = lambda: _broken_body(status, failure)
     result = wire.execute()
     wire.check(result)
     assert wire.sdk_errors == [
@@ -946,6 +1212,8 @@ def test_refusal_callback_interrupt_propagates(tmp_path, monkeypatch, update, in
         "no-id",
         "conflict-401",
         "conflict-412",
+        "body-cut",
+        "body-gzip",
     ],
 )
 def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
@@ -961,6 +1229,9 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     from tridentine_calendar_google_sync import cli
 
     wire = _setup(tmp_path, monkeypatch, False, case)
+    if case.startswith("body-"):
+        outcome = "applied" if case == "body-cut" else "unchanged"
+        _BodyService(wire, case.removeprefix("body-"), outcome=outcome)
     if case.startswith("conflict-"):
         status = int(case[-3:])
         wire.mutate = lambda: _google_error(status, "backendError")
@@ -1010,7 +1281,11 @@ def test_cli_persists_the_wire_outcome(tmp_path, monkeypatch, capsys, case):
     journal = load_test_write_journal(journal_path)
     report = json.loads(report_path.read_bytes())
     verify_test_write_json_report(report, journal)
-    recovered = case in {"eof-ok", "partial"}
+    recovered = case in {"eof-ok", "partial", "body-cut"}
+    if case.startswith("body-"):
+        assert report["state"] == ("succeeded" if recovered else "uncertain")
+        assert wire.final_get == 1
+        _assert_detached(wire.last_error)
     success = case == "normal" or recovered
     assert code == (cli.EXIT_VALID if success else cli.EXIT_FATAL_GUARD)
     attempts = int(case != "build-failed")
