@@ -374,7 +374,7 @@ def missing_id_journal(tmp_path, synthetic_profile_factory, monkeypatch):
     return result
 
 
-def _rehash_wire_journal(data, *, v1_entry=None, aggregate_version="v2"):
+def _rehash_wire_journal(data, *, v1_entry=None, entry_version="v2", aggregate_version="v2"):
     """Model a self-consistent wire document independently of the reader."""
 
     def digest(domain, payload):
@@ -389,7 +389,8 @@ def _rehash_wire_journal(data, *, v1_entry=None, aggregate_version="v2"):
     for i, entry in enumerate(data["entries"]):
         entry["previous_entry_hash"] = previous
         payload = {k: v for k, v in entry.items() if k != "entry_hash"}
-        previous = digest(f"test-write-journal-entry:{'v1' if i == v1_entry else 'v2'}", payload)
+        version = "v1" if i == v1_entry else entry_version
+        previous = digest(f"test-write-journal-entry:{version}", payload)
         entry["entry_hash"] = previous
     data["last_entry_hash"] = previous
     payload = {k: v for k, v in data.items() if k != "journal_content_hash"}
@@ -543,3 +544,219 @@ def test_v2_wire_requires_explicit_typed_fields(missing_id_journal, where, field
         record[field] = change
     with pytest.raises(JournalError):
         parse_test_write_journal_bytes(json.dumps(data).encode())
+
+
+def _duplicate_v1_journal(*, legacy=False, run_ref="R-111111111111"):
+    """Build an independent wire record, including the pre-change failed terminal."""
+    refs = {
+        "operation": "add",
+        "run_spec_ref": run_ref,
+        "target_safe_ref": "T-222222222222",
+        "source_ref": "U-333333333333",
+    }
+    state = "failed" if legacy else "uncertain"
+    counts = {"mutation_retry_count": 0, "recovered_after_uncertain": False}
+    entries = []
+    # One preflight, one import, one lookup with a read retry.
+    for phase, status, code, api, retries, mutations in (
+        ("preflight", "succeeded", None, 1, 0, 0),
+        ("mutation", "uncertain", "write_outcome_uncertain", 2, 0, 1),
+        ("uncertain_check", state, "duplicate_identity", 4, 1, 1),
+    ):
+        counts.update(
+            api_call_count=api, read_retry_count=retries, mutation_attempt_count=mutations
+        )
+        entries.append(
+            dict(
+                refs,
+                **counts,
+                sequence=len(entries),
+                phase=phase,
+                status=status,
+                safe_error_code=code,
+            )
+        )
+    data = dict(
+        refs,
+        **counts,
+        schema_version="1.0",
+        journal_type="test-write-operation-journal-v1",
+        live_test_write=True,
+        test_only=True,
+        production_locked=True,
+        rollback_available=False,
+        state=state,
+        entry_count=len(entries),
+        entries=entries,
+    )
+    raw = _rehash_wire_journal(data, entry_version="v1", aggregate_version="v1")
+    journal = parse_test_write_journal_bytes(raw)
+    assert json.loads(render_test_write_journal_json(journal)) == data
+    return journal
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "update",
+        "wrong-operation",
+        "wrong-reference",
+        "no-attempt",
+        "retry",
+        "acknowledged",
+        "preflight-only",
+        "mutation-code",
+        "misplaced-duplicate",
+        "extra-mutation-call",
+        "no-lookup",
+        "too-many-calls",
+        "preflight-retries",
+        "mutation-retry-increase",
+        "lookup-retries",
+        "aggregate",
+        "recovered",
+        "v2",
+    ],
+)
+def test_rehashed_duplicate_uncertain_history_is_rejected(case):
+    data = _duplicate_v1_journal().model_dump(mode="json")
+    before, mutation, stop = data["entries"]
+    if case == "update":
+        for record in (data, before, mutation, stop):
+            record["operation"] = "update"
+    elif case == "wrong-operation":
+        stop["operation"] = "update"
+    elif case == "wrong-reference":
+        mutation["source_ref"] = "U-444444444444"
+    elif case == "no-attempt":
+        for record in (data, mutation, stop):
+            record["mutation_attempt_count"] = 0
+    elif case == "retry":
+        mutation["mutation_retry_count"] = 1
+    elif case == "acknowledged":
+        mutation.update(status="succeeded", safe_error_code=None)
+    elif case == "preflight-only":
+        stop.update(phase="preflight", sequence=0, mutation_attempt_count=0)
+        data.update(entries=[stop], entry_count=1, mutation_attempt_count=0)
+    elif case == "mutation-code":
+        mutation["safe_error_code"] = "duplicate_identity"
+    elif case == "misplaced-duplicate":
+        mutation["safe_error_code"] = "duplicate_identity"
+        stop["safe_error_code"] = "write_outcome_uncertain"
+    elif case == "extra-mutation-call":
+        mutation["api_call_count"] = 3
+        data["read_retry_count"] = stop["read_retry_count"] = 0
+    elif case == "no-lookup":
+        data["api_call_count"] = stop["api_call_count"] = 2
+        data["read_retry_count"] = stop["read_retry_count"] = 0
+    elif case == "too-many-calls":
+        data["api_call_count"] = stop["api_call_count"] = 11
+    elif case == "preflight-retries":
+        before["read_retry_count"] = mutation["read_retry_count"] = 1
+    elif case == "mutation-retry-increase":
+        mutation["read_retry_count"] = 1
+    elif case == "lookup-retries":
+        data["read_retry_count"] = stop["read_retry_count"] = 2
+    elif case == "aggregate":
+        data["read_retry_count"] = 0
+    elif case == "recovered":
+        data["recovered_after_uncertain"] = stop["recovered_after_uncertain"] = True
+    elif case == "v2":
+        data.update(schema_version="2.0", journal_type="test-write-operation-journal-v2")
+    version = "v2" if case == "v2" else "v1"
+    raw = _rehash_wire_journal(data, entry_version=version, aggregate_version=version)
+    with pytest.raises(JournalError) as rejected:
+        parse_test_write_journal_bytes(raw)
+    assert "hash" not in rejected.value.code
+
+
+@pytest.mark.parametrize(
+    ("entry", "field", "value"),
+    [
+        (None, "api_call_count", 4.0),
+        (None, "mutation_retry_count", False),
+        (None, "test_only", 1),
+        (None, "live_test_write", False),
+        (None, "production_locked", False),
+        (None, "rollback_available", 0),
+        (None, "read_retry_count", 0),
+        (None, "recovered_after_uncertain", 0),
+        (0, "api_call_count", True),
+        (0, "read_retry_count", False),
+        (1, "mutation_retry_count", False),
+        (1, "mutation_attempt_count", True),
+        (1, "recovered_after_uncertain", 0),
+        (2, "source_ref", "invalid-reference"),
+    ],
+)
+def test_duplicate_uncertain_rejects_unvalidated_copies(entry, field, value):
+    journal = _duplicate_v1_journal()
+    data = journal.model_dump(mode="json")
+    record = data if entry is None else data["entries"][entry]
+    record[field] = value
+    # Rebuild the complete chain independently, without serializing a malformed model.
+    raw = _rehash_wire_journal(data, entry_version="v1", aggregate_version="v1")
+    with pytest.raises(JournalError) as rejected:
+        parse_test_write_journal_bytes(raw)
+    assert "hash" not in rejected.value.code
+    entries = []
+    for i, (original, wire) in enumerate(zip(journal.entries, data["entries"], strict=True)):
+        changes = {name: wire[name] for name in ("entry_hash", "previous_entry_hash")}
+        if i == entry:
+            changes[field] = value
+        entries.append(original.model_copy(update=changes))
+    updates = {name: data[name] for name in ("last_entry_hash", "journal_content_hash")}
+    if entry is None:
+        updates[field] = value
+    forged = journal.model_copy(update={**updates, "entries": tuple(entries)})
+    with pytest.raises(JournalError) as rejected:
+        verify_test_write_journal(forged)
+    assert "hash" not in rejected.value.code
+    with pytest.raises(JournalError):
+        render_test_write_journal_json(forged)
+
+
+@pytest.mark.parametrize(
+    ("entry", "field", "value"),
+    [
+        (None, "schema_version", "omit"),
+        (None, "journal_type", "omit"),
+        (None, "production_locked", "omit"),
+        (None, "mutation_retry_count", False),
+        (0, "safe_error_code", "omit"),
+        (1, "mutation_retry_count", "omit"),
+        (2, "mutation_retry_count", False),
+        (2, "recovered_after_uncertain", "omit"),
+    ],
+)
+def test_duplicate_uncertain_wire_rejects_silent_defaulting(entry, field, value):
+    data = _duplicate_v1_journal().model_dump(mode="json")
+    record = data if entry is None else data["entries"][entry]
+    if value == "omit":
+        del record[field]
+    else:
+        record[field] = value
+    # The unchanged digest would verify if the field were silently restored or coerced.
+    with pytest.raises(JournalError):
+        parse_test_write_journal_bytes(json.dumps(data).encode())
+
+
+def test_duplicate_uncertain_cannot_skip_validation_with_plain_state():
+    journal = _duplicate_v1_journal()
+    forged = _rehash_journal(journal.model_copy(update={"mutation_retry_count": False}))
+    # Same wire state and hash, but plain strings must not bypass the enum guard.
+    forged = forged.model_copy(update={"state": "uncertain"})
+    with pytest.raises(JournalError) as rejected:
+        verify_test_write_journal(forged)
+    assert "hash" not in rejected.value.code
+
+
+@pytest.mark.parametrize("field", ["phase", "status", "operation"])
+def test_duplicate_uncertain_requires_typed_entries(field):
+    journal = _duplicate_v1_journal()
+    first, mutation, stop = journal.entries
+    changed = stop.model_copy(update={field: getattr(stop, field).value})
+    forged = journal.model_copy(update={"entries": (first, mutation, changed)})
+    with pytest.raises(JournalError) as rejected:
+        verify_test_write_journal(forged)
+    assert rejected.value.__context__ is rejected.value.__cause__ is None

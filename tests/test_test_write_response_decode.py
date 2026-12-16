@@ -159,7 +159,7 @@ def test_sdk_decode_reconciliation(tmp_path: Path, operation: str, outcome: str)
         result.state
         is {
             "verified": State.SUCCEEDED,
-            "duplicate": State.FAILED,
+            "duplicate": State.UNCERTAIN,
             "insufficient": State.UNCERTAIN,
             "read_failure": State.UNCERTAIN,
         }[outcome]
