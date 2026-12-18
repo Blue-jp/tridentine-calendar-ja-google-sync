@@ -169,6 +169,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # The latch belongs to the operation, even if a different connection is
         # constructed. Multiple send() calls can belong to one HTTP request.
         lost = _InterruptedSend()
+        no_recovery = _InterruptedSend()
 
         class Connection(httplib2.HTTPSConnectionWithTimeout):  # type: ignore[misc]
             body_status: int | None = None
@@ -188,15 +189,38 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                 started = True
                 super().send(data)
 
+            _receiving: HTTPResponse | None = None
+
+            def response_class(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+                # Preserve the exact response type needed by the body failure checks.
+                response: HTTPResponse = super().response_class(*args, **kwargs)
+                self._receiving = response if type(response) is HTTPResponse else None
+                return response
+
             def getresponse(self) -> Any:
                 try:
                     response = super().getresponse()
-                except (BadStatusLine, ResponseNotReady, ConnectionError, TimeoutError):
-                    # Includes RemoteDisconnected. Stop before httplib2 reconnects.
-                    raise lost from None
-                # Headers identify a possible success, never a completed refusal.
-                self.body_status = response.status if type(response) is HTTPResponse else None
-                return response
+                except (OSError, HTTPException) as exc:
+                    # CPython can set the status before version and header checks.
+                    status = self._receiving.status if self._receiving is not None else None
+                    if status in (401, 412):
+                        marker = no_recovery
+                    elif not isinstance(status, int) or 200 <= status < 300:
+                        marker = lost
+                    elif isinstance(
+                        exc, (BadStatusLine, ResponseNotReady, ConnectionError, TimeoutError)
+                    ):
+                        # Preserve the existing recovery boundary for other partial statuses.
+                        marker = lost
+                    else:
+                        marker = no_recovery
+                else:
+                    self.body_status = response.status if type(response) is HTTPResponse else None
+                    return response
+                finally:
+                    self._receiving = None
+                # Leave the handler first so neither marker retains the parser exception.
+                raise marker
 
         class MutationHttp(httplib2.Http):  # type: ignore[misc]
             def _conn_request(
@@ -257,6 +281,10 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
             # A marker re-raised by a callback belongs to a different execution.
             raise safe_google_error_from_exception(exc, attempt=1, operation=operation) from None
         except _InterruptedSend as exc:
+            if exc is no_recovery and started:
+                raise SafeGoogleError(
+                    status=None, reason="unknown", retryable=False, attempt=1, operation=operation
+                ) from None
             if exc is not lost or not started:
                 raise
             raise _MutationDeliveryUnknown(operation) from None
