@@ -177,10 +177,11 @@ callbacks. Revalidate that ordering and the SDK JSON decoder boundary on upgrade
 For import and patch, the v1 journal records `MUTATION/UNCERTAIN` and the runner
 uses the same recovery reads as for a lost response in the following cases.
 
-- A send that has started fails with a transport error, or the connection loses
-  the response while acquiring the status and headers. This includes
-  `RemoteDisconnected`, `BadStatusLine` and `ResponseNotReady`. Reconciliation
-  starts without reconnecting to send the mutation again.
+- A send that has started fails with a transport error. During response
+  acquisition, the dedicated connection also treats an `OSError` (including
+  TLS errors) or `http.client.HTTPException` as a lost response if the final
+  status is still unknown or is 2xx. Partial responses with other statuses
+  follow the rules below. Reconciliation never resends the mutation.
 - This request's HTTP 2xx response (except 204) fails during body reading
   (`http.client.IncompleteRead`) or decompression
   (`httplib2.FailedToDecompressContent`). The runner reconciles by reading
@@ -190,24 +191,50 @@ uses the same recovery reads as for a lost response in the following cases.
   raises `UnicodeDecodeError` while decoding that response body as UTF-8.
   The SDK skips body decoding for HTTP 204.
 
-Only the dedicated connection for the current method supplies the status.
-After sending starts, `getresponse()` returns the HTTP response with its headers.
-The SDK normally processes a body for successful responses except 204. At
-this point the adapter can identify a 2xx body failure, but a status alone
-cannot establish a completed refusal. A 401 or 412 interrupted during reading
-or decompression still stops as `unknown` / `FAILED` without a recovery read.
-A completed 401 or 412 follows the confirmed refusal rules above.
+The dedicated connection delegates to the standard `response_class` factory.
+It tracks the exact `HTTPResponse` only during this call to `getresponse()`.
+In CPython 3.12, `HTTPResponse.begin()` skips `100 Continue` and sets the
+final numeric status before validating the HTTP version and reading headers.
+A failure before the final status still permits recovery.
+
+If that response already holds 401 or 412 when either exception family
+interrupts `getresponse()`, the run stops at `MUTATION/FAILED` with
+`unknown` and no recovery read. This includes an unsupported HTTP version.
+A matching read could reflect another writer's change. The stop neither
+confirms a refusal nor proves the mutation had no effect. Exception attributes
+and earlier responses cannot supply the status.
+
+For any other non-2xx status already parsed, including redirects, 403, 429
+and 500, only the previously handled `BadStatusLine`, `ResponseNotReady`,
+`ConnectionError` and `TimeoutError` families permit a recovery read.
+Other `OSError` and `HTTPException` failures at this point still stop as
+`unknown` / `FAILED` without a read. This keeps the broader handling of
+lost responses from turning a competing write into a new recovery success.
+The existing recovery paths can still observe another writer's change.
+These rules apply only while `getresponse()` is running. They do not define
+a general policy for whether an HTTP error proves the mutation failed.
+
+After `getresponse()` returns, httplib2 0.32.0 reads and decompresses the body
+outside this handler. For 401 and 412, `IncompleteRead` and
+`FailedToDecompressContent` at this stage still stop as `unknown` / `FAILED`
+without a recovery read. Only a complete 401 or 412 receives the confirmed
+refusal classification described above.
 
 The adapter checks the raising functions within httplib2's `Http._conn_request`
-because the same exception types can arise outside this response. On dependency
-or Python upgrades, recheck the direct code paths from `HTTPResponse.read` to
+because the same exception types can arise outside this response. On Python
+or SDK upgrades, recheck the response factory, interim responses, status
+assignment, version checks and the header/body boundary. Also recheck the
+direct code paths from `HTTPResponse.read` to
 `_safe_read` or `_read_chunked` and from `_conn_request` to `_decompressContent`
 (gzip, deflate and zlib in httplib2 0.32.0). An unrecognized path or an older
 traceback tail does not qualify. Exception attributes, authentication refresh,
 shared reads, callbacks and SDK postprocessing cannot supply this evidence.
-Other transport errors, HTTP statuses (including 403, 429 and 500) and decode
-exceptions without the required evidence keep their existing handling. A
-string-keyed import response without a usable event ID follows the v2 stop below.
+
+Body failures, read-back failures after acknowledgement and retries for shared
+reads or authentication keep their existing handling. The same applies to
+other transport errors, complete HTTP responses (including 403, 429 and 500)
+and decode exceptions without the required evidence. A string-keyed import
+response without a usable event ID follows the v2 stop below.
 
 For import recovery, the runner looks up the `iCalUID`. Recovery requires exactly one matching event with the desired state, a nonempty string Google event ID, and a nonempty string ETag.
 

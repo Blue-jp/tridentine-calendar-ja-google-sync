@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+import gc
 import gzip
 import io
 import json
+import ssl
 import traceback
+import weakref
 import zlib
 from collections import Counter
-from http.client import HTTPConnection, HTTPResponse, IncompleteRead, ResponseNotReady
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPResponse,
+    IncompleteRead,
+    LineTooLong,
+    ResponseNotReady,
+    UnknownProtocol,
+)
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from phase5a1_helpers import prewrite_page
 from test_test_write_transport_phase5a import _budget_inputs
+from test_test_write_update_provenance import _approved_inputs, _candidate
 
 from tridentine_calendar_google_sync.google_errors import SafeGoogleError
 from tridentine_calendar_google_sync.google_optional import load_google_optional_bindings
@@ -100,10 +113,13 @@ class _Socket:
         if method == "PATCH":
             assert headers[b"if-match"].decode() == self.wire.spec.operation.expected_etag
             assert parse_qs(urlsplit(path).query)["sendUpdates"] == ["none"]
-            assert set(json.loads(body)) == {"description"}
+            if "normal_plan" in self.wire.bindings:
+                assert set(json.loads(body)) == {"summary", "start", "end"}
+            else:
+                assert set(json.loads(body)) == {"description"}
         self.wire.payload = json.loads(body)
         self.wire.completed += 1
-        return io.BytesIO(self.wire.mutate())
+        return self.wire.response_stream(self.wire.mutate())
 
     def close(self):
         self.closed = True
@@ -121,6 +137,7 @@ class _Wire:
         self.counts = Counter()
         self.auth_status = 200
         self.callback = None
+        self.response_stream = io.BytesIO
         self.classified = []
         self.sdk_errors = []
         self.body_errors = []
@@ -259,12 +276,12 @@ class _Wire:
         assert result.api_call_count <= 10
 
 
-def _setup(tmp_path, monkeypatch, update, case):
+def _setup(tmp_path, monkeypatch, update, case, *, inputs=None):
     import httplib2
     from google.auth.credentials import AnonymousCredentials
     from googleapiclient.http import HttpRequest
 
-    wire = _Wire(_budget_inputs(tmp_path, update=update), update, case)
+    wire = _Wire(inputs or _budget_inputs(tmp_path, update=update), update, case)
     # Avoid urllib3's import-time loopback probe in an isolated test process.
     with monkeypatch.context() as scope:
         scope.setattr("socket.has_ipv6", False)
@@ -793,10 +810,15 @@ class _BodyService:
         if not wire.completed:
             return self.preflight(path)
         wire.final_get += 1
+        if self.outcome == "second-page-failed" and wire.final_get == 2:
+            assert parse_qs(urlsplit(path).query)["pageToken"] == ["next"]
+            return _reply(403)
         if self.outcome == "read-failed":
             return _reply(403)
         rows = [dict(event) for event in self.events]
-        if self.outcome == "duplicate":
+        if self.outcome in {"colorId", "eventLabelId"}:
+            rows[0][self.outcome] = "unexpected"
+        if self.outcome in {"duplicate", "second-page-failed", "budget"}:
             rows.append({**rows[0], "id": "second"})
         if self.outcome == "mismatch":
             rows[0]["summary"] = "different"
@@ -810,9 +832,495 @@ class _BodyService:
             assert parse_qs(urlsplit(path).query)["iCalUID"] == [
                 wire.spec.operation.desired_state.ical_uid
             ]
-            return _reply(value=prewrite_page(rows, summary=wire.target.expected_summary))
+            more = self.outcome in {"second-page-failed", "budget"}
+            page = prewrite_page(
+                rows, summary=wire.target.expected_summary, next_page_token="next" if more else None
+            )
+            return _reply(value=page)
         assert urlsplit(path).path.endswith("/" + wire.spec.operation.google_event_id)
         return _reply(value=rows[0])
+
+
+def _normal_inputs(tmp_path, update):
+    inputs = _approved_inputs(tmp_path, add=not update)
+    plan, spec, challenge = _candidate(inputs, "approved")
+    bindings = {
+        "normal_plan": plan,
+        "current_snapshot_hash": spec.current_snapshot_hash,
+        "current_plan_hash": plan.plan_content_hash,
+        "current_baseline_hash": spec.trusted_baseline_hash,
+    }
+    if update:
+        bindings.update(
+            update_profile=inputs.profile,
+            update_source=inputs.source,
+            update_snapshot=inputs.snapshot,
+            trusted_baseline=inputs.baseline,
+        )
+    else:
+        bindings.update(
+            normal_profile=inputs.profile,
+            normal_source=inputs.source,
+            normal_snapshot=inputs.snapshot,
+        )
+    return spec, inputs.target, bindings, challenge, inputs.page["items"], inputs.after
+
+
+def _interrupt_response(wire, kind, status, *, response_refs=None):
+    """Use the real HTTP parser. Only the mutation gets this stream."""
+    observed = []
+    interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+    header_errors = {
+        "reset": ConnectionResetError,
+        "timeout": TimeoutError,
+        "tls-headers": ssl.SSLEOFError,
+    }
+
+    class Stream(io.BytesIO):
+        def readline(self, *args, **kwargs):
+            if response_refs is not None and not response_refs:
+                response = wire.mutation_sockets[0].connection._receiving
+                assert type(response) is HTTPResponse
+                response_refs.append(weakref.ref(response))
+            if kind == "tls" and not self.tell():
+                observed.append("tls")
+                raise ssl.SSLEOFError(_PRIVATE)
+            if kind == "continue-only" and self.tell() == len(interim):
+                observed.append("no-final-status")
+                raise OSError(_PRIVATE)
+            if kind in header_errors and self.tell():
+                raise header_errors[kind](_PRIVATE)
+            if kind == "headers" and self.tell():
+                observed.append("headers")
+                raise OSError(_PRIVATE)
+            line = super().readline(*args, **kwargs)
+            if line.startswith(b"HTTP/"):
+                observed.append(line.split()[1])
+            return line
+
+    def stream(_):
+        if kind == "protocol":
+            return Stream(_reply(status).replace(b"HTTP/1.1", b"HTTP/3.0"))
+        if kind == "long":
+            return Stream(b"HTTP/1.1 200 " + b"x" * 65536 + b"\r\n")
+        if kind == "long-header":
+            return Stream(_reply(status, headers="X-Test: " + "a" * 65536 + "\r\n"))
+        if kind == "continue-only":
+            return Stream(interim)
+        if kind in {"count", "continue"}:
+            prefix = interim if kind == "continue" else b""
+            return Stream(prefix + _reply(status, headers="X-Test: 1\r\n" * 101))
+        return Stream(_reply(status))
+
+    wire.response_stream = stream
+    return observed
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("protocol", UnknownProtocol),
+        ("long", LineTooLong),
+        ("count", HTTPException),
+        ("tls", ssl.SSLEOFError),
+        ("headers", OSError),
+    ],
+)
+def test_getresponse_parser_failure(tmp_path, monkeypatch, update, kind, error):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "eof")
+    observed = _interrupt_response(wire, kind, 200)
+    failures = []
+    begin = HTTPResponse.begin
+
+    def parse(response):
+        try:
+            return begin(response)
+        except (OSError, HTTPException) as exc:
+            failures.append(type(exc))
+            raise
+
+    monkeypatch.setattr(HTTPResponse, "begin", parse)
+    result = wire.execute()
+    wire.check(result)
+    assert failures == [error]
+    assert observed == {"tls": ["tls"], "headers": [b"200", "headers"]}.get(kind, [b"200"])
+    assert service.applied == 1
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+
+
+def _check_reconciliation(tmp_path, wire, result, *, recovered, code=None):
+    operation = "events.patch" if wire.method == "PATCH" else "events.import"
+    assert wire.started == wire.completed == 1
+    assert type(wire.last_error) is _MutationDeliveryUnknown
+    assert wire.classified == [(None, "transport_error", False, 1, operation)]
+    _assert_detached(wire.last_error)
+    assert wire.order[-1] == ("get" if wire.method == "PATCH" else "uid")
+    assert result.schema_version == "1.0"
+    assert result.state.value == ("succeeded" if recovered else "uncertain")
+    assert result.journal.state.value == ("completed" if recovered else "uncertain")
+    assert result.read_back_verified is result.recovered_after_uncertain is recovered
+    assert result.success is recovered and result.stopped is not recovered
+    assert result.safe_findings == (() if recovered else (code,))
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in result.journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "uncertain", "write_outcome_uncertain"),
+        ("uncertain_check", "recovered" if recovered else "uncertain", code),
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("normal", [False, True], ids=["dedicated", "normal"])
+@pytest.mark.parametrize("outcome", ["applied", "unchanged", "other"])
+def test_getresponse_writer_outcome(tmp_path, monkeypatch, update, normal, outcome):
+    inputs = _normal_inputs(tmp_path, update) if normal else None
+    wire = _setup(tmp_path, monkeypatch, update, "normal", inputs=inputs)
+    service = _BodyService(wire, "eof", outcome=outcome)
+    # A UID query returns only the target, even if preflight listed the whole calendar.
+    service.events = [wire.items[0]] if update else []
+    _interrupt_response(wire, "protocol", 200)
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == int(outcome == "applied")
+    if outcome == "other":
+        assert service.events[0]["etag"] == "other-version"
+    assert wire.final_get == 1
+    assert wire.order == (["list", "get", "patch", "get"] if update else ["list", "import", "uid"])
+    # The read establishes the desired state, not which actor applied it.
+    recovered = outcome != "unchanged"
+    _check_reconciliation(
+        tmp_path,
+        wire,
+        result,
+        recovered=recovered,
+        code=None if recovered else "write_outcome_uncertain",
+    )
+
+
+@pytest.mark.parametrize(
+    ("update", "outcome"),
+    [
+        (False, "missing-id"),
+        (True, "wrong-id"),
+        (True, "missing-etag"),
+        (False, "mismatch"),
+        (True, "read-failed"),
+        (False, "colorId"),
+        (True, "eventLabelId"),
+        (False, "duplicate"),
+        (False, "second-page-failed"),
+        (False, "budget"),
+    ],
+)
+def test_getresponse_inconclusive(tmp_path, monkeypatch, update, outcome):
+    case = "budget-lookup" if outcome == "budget" else "normal"
+    wire = _setup(tmp_path, monkeypatch, update, case)
+    service = _BodyService(wire, "eof", outcome=outcome)
+    _interrupt_response(wire, "headers", 200)
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == 1
+    assert wire.final_get == (2 if outcome == "second-page-failed" else 1)
+    if outcome == "budget":
+        assert result.api_call_count == 10
+    code = "duplicate_identity" if outcome == "duplicate" else "write_outcome_uncertain"
+    _check_reconciliation(tmp_path, wire, result, recovered=False, code=code)
+
+
+def _assert_partial_stop(tmp_path, wire, result, service):
+    wire.check(result)
+    update = wire.method == "PATCH"
+    operation = "events.patch" if update else "events.import"
+    assert service.applied == 0
+    if service.outcome == "other":
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert wire.final_get == wire.reconnects == result.mutation_retry_count == 0
+    assert wire.order == (["list", "get", "patch"] if update else ["list", "import"])
+    assert wire.reads == 1 + int(update)
+    assert type(wire.last_error) is SafeGoogleError
+    assert wire.classified == [(None, "unknown", False, 1, operation)]
+    _assert_detached(wire.last_error)
+    assert result.state.value == result.journal.state.value == "failed"
+    assert result.schema_version == "1.0" and result.safe_findings == ("unknown",)
+    assert result.stopped and not result.success
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in result.journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "failed", "unknown"),
+    ]
+    _evidence(tmp_path, result)
+
+
+def _run_partial_status(tmp_path, monkeypatch, update, status, kind, outcome):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "eof", status=status, outcome=outcome)
+    refs = []
+    observed = _interrupt_response(wire, kind, status, response_refs=refs)
+    result = wire.execute()
+    wire.check(result)
+    lines = ([b"100"] if kind == "continue" else []) + [str(status).encode()]
+    assert observed == lines + (["headers"] if kind == "headers" else [])
+    assert service.applied == 0
+    if outcome == "other":
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+    assert wire.mutation_sockets[0].connection._receiving is None
+    gc.collect()
+    assert len(refs) == 1 and refs[0]() is None
+    return wire, service, result
+
+
+@pytest.mark.parametrize("status", [403, 429, 500])
+@pytest.mark.parametrize("kind", ["headers", "tls-headers", "count", "long-header", "protocol"])
+@pytest.mark.parametrize("outcome", ["unchanged", "other"])
+def test_getresponse_other_status_no_new_recovery(
+    tmp_path, monkeypatch, update, status, kind, outcome
+):
+    wire, service, result = _run_partial_status(
+        tmp_path, monkeypatch, update, status, kind, outcome
+    )
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (302, "headers"),
+        (400, "protocol"),
+        (404, "count"),
+        (408, "headers"),
+        (409, "tls-headers"),
+        (502, "long-header"),
+        (503, "protocol"),
+        (504, "headers"),
+        (403, "continue"),
+        (429, "continue"),
+        (500, "continue"),
+    ],
+)
+def test_getresponse_partial_redirect_or_error(tmp_path, monkeypatch, update, status, kind):
+    wire, service, result = _run_partial_status(
+        tmp_path, monkeypatch, update, status, kind, "other"
+    )
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize("status", [302, 403, 429, 500])
+@pytest.mark.parametrize("kind", ["reset", "timeout"])
+@pytest.mark.parametrize("outcome", ["unchanged", "other"])
+def test_getresponse_existing_recovery(tmp_path, monkeypatch, update, status, kind, outcome):
+    # Preserve the existing read on connection loss. It cannot identify the writer.
+    wire, _, result = _run_partial_status(tmp_path, monkeypatch, update, status, kind, outcome)
+    assert wire.final_get == 1
+    recovered = outcome == "other"
+    _check_reconciliation(
+        tmp_path,
+        wire,
+        result,
+        recovered=recovered,
+        code=None if recovered else "write_outcome_uncertain",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"), [(200, "continue"), (204, "headers"), (299, "protocol")]
+)
+def test_getresponse_partial_success_status(tmp_path, monkeypatch, update, status, kind):
+    wire, _, result = _run_partial_status(tmp_path, monkeypatch, update, status, kind, "unchanged")
+    assert wire.final_get == 1
+    _check_reconciliation(tmp_path, wire, result, recovered=False, code="write_outcome_uncertain")
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("kind", ["headers", "count"])
+@pytest.mark.parametrize("outcome", ["unchanged", "other"])
+def test_getresponse_partial_headers(tmp_path, monkeypatch, update, status, kind, outcome):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "unused", status=status, outcome=outcome)
+    observed = _interrupt_response(wire, kind, status)
+    result = wire.execute()
+    assert observed == [str(status).encode()] + (["headers"] if kind == "headers" else [])
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize(
+    "kind", ["reset", "timeout", "tls-headers", "long-header", "continue", "protocol"]
+)
+def test_getresponse_partial_variants(tmp_path, monkeypatch, update, status, kind):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "unused", status=status, outcome="other")
+    observed = _interrupt_response(wire, kind, status)
+    result = wire.execute()
+    assert observed == ([b"100"] if kind == "continue" else []) + [str(status).encode()]
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_getresponse_normal_plan_partial(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal", inputs=_normal_inputs(tmp_path, update))
+    service = _BodyService(wire, "unused", status=status, outcome="other")
+    observed = _interrupt_response(wire, "headers", status)
+    result = wire.execute()
+    assert observed == [str(status).encode(), "headers"]
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+def test_getresponse_continue_without_final_status(tmp_path, monkeypatch, update):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    service = _BodyService(wire, "eof")
+    observed = _interrupt_response(wire, "continue-only", 100)
+    result = wire.execute()
+    wire.check(result)
+    assert observed == [b"100", "no-final-status"] and service.applied == 1
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_getresponse_reused_header_error(tmp_path, monkeypatch, status):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    error = OSError(_PRIVATE)
+    error.status = error.status_code = status
+    error.resp = SimpleNamespace(status=status)
+
+    class Headers(io.BytesIO):
+        def readline(self, *args, **kwargs):
+            if self.tell():
+                raise error
+            return super().readline(*args, **kwargs)
+
+    wire.response_stream = Headers
+    send = wire.mutate
+    wire.mutate = lambda: _reply(status)
+    first = wire.execute()
+    wire.check(first)
+    assert first.safe_findings == ("unknown",) and wire.final_get == 0
+    _assert_detached(wire.last_error)
+
+    class NoStatus(io.BytesIO):
+        def readline(self, *args, **kwargs):
+            raise error
+
+    # Even the same error and its old traceback cannot supply this response's status.
+    wire.started = wire.completed = wire.reads = 0
+    wire.mutate = send
+    wire.response_stream = NoStatus
+    second = wire.execute()
+    assert wire.started == wire.completed == wire.final_get == 1
+    assert wire.counts["http_request"] == 2 and wire.reconnects == 0
+    assert wire.mutation_sockets[0].connection is not wire.mutation_sockets[1].connection
+    assert second.success and second.recovered_after_uncertain and not second.mutation_retry_count
+    assert type(wire.last_error) is _MutationDeliveryUnknown
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, second)
+
+
+@pytest.mark.parametrize("kind", ["ok", "partial", "no-status", "interrupt", "exit"])
+def test_getresponse_response_lifetime(tmp_path, monkeypatch, kind):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    seen = []
+    begin = HTTPResponse.begin
+
+    def track(response):
+        if wire.completed and not wire.final_get:
+            assert type(response) is HTTPResponse
+            conn = wire.mutation_sockets[0].connection
+            seen.append((weakref.ref(response), getattr(conn, "_receiving", None) is response))
+        return begin(response)
+
+    monkeypatch.setattr(HTTPResponse, "begin", track)
+    if kind in {"partial", "interrupt", "exit"}:
+        wire.mutate = lambda: _reply(412, headers=f"X-Test: {_PRIVATE}\r\n")
+
+        error_type = {"partial": TimeoutError, "interrupt": KeyboardInterrupt, "exit": SystemExit}[
+            kind
+        ]
+
+        class Interrupted(io.BytesIO):
+            def readline(self, *args, **kwargs):
+                if self.tell():
+                    raise error_type(_PRIVATE)
+                return super().readline(*args, **kwargs)
+
+        wire.response_stream = Interrupted
+    elif kind == "no-status":
+        wire.mutate = lambda: b""
+
+    if kind in {"interrupt", "exit"}:
+        with pytest.raises(KeyboardInterrupt if kind == "interrupt" else SystemExit):
+            wire.execute()
+        assert wire.final_get == 0
+    else:
+        result = wire.execute()
+        wire.check(result)
+        assert result.success is (kind != "partial")
+        if wire.last_error:
+            _assert_detached(wire.last_error)
+        _evidence(tmp_path, result)
+    assert wire.started == wire.completed == 1 and wire.reconnects == 0
+    assert len(seen) == 1 and seen[0][1]
+    assert all(req.postproc is original for req, original in wire.requests)
+    sock = wire.mutation_sockets[0]
+    assert sock.closed and sock.connection.sock is None and sock.connection._receiving is None
+    # Keep the connection and public error alive while checking the response is collectible.
+    gc.collect()
+    assert seen[0][0]() is None
+
+
+@pytest.mark.parametrize("status", [401, 412])
+def test_getresponse_untrusted_status(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+
+    def fail():
+        exc = OSError(_PRIVATE)
+        exc.status = exc.status_code = status
+        exc.resp = SimpleNamespace(status=status)
+        raise exc
+
+    wire.mutate = fail
+    result = wire.execute()
+    wire.check(result)
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+
+
+@pytest.mark.parametrize("stage", ["connect", "body", "callback", "read"])
+def test_getresponse_scope(tmp_path, monkeypatch, stage):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+
+    def fail(*args):
+        raise OSError(_PRIVATE)
+
+    if stage == "connect":
+        connect = wire.connect
+
+        def connect_after_preflight(connection):
+            if wire.reads:
+                raise ssl.SSLEOFError(_PRIVATE)
+            connect(connection)
+
+        wire.connect = connect_after_preflight
+    elif stage == "body":
+
+        class BrokenBody(io.BytesIO):
+            read = fail
+
+        wire.response_stream = BrokenBody
+    elif stage == "callback":
+        wire.callback = fail
+    else:
+        read = wire.read
+        wire.read = lambda path: fail() if wire.completed else read(path)
+
+    result = wire.execute()
+    sent = int(stage != "connect")
+    assert wire.started == wire.completed == result.mutation_attempt_count == sent
+    assert wire.reconnects == result.mutation_retry_count == 0
+    assert result.state.value == "failed" and not result.recovered_after_uncertain
+    phase = {"connect": "preflight", "read": "read_back"}.get(stage, "mutation")
+    assert result.journal.entries[-1].phase.value == phase
+    if stage != "read":
+        _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
 
 
 @pytest.mark.parametrize(
