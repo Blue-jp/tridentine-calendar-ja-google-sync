@@ -186,6 +186,9 @@ uses the same recovery reads as for a lost response in the following cases.
   (`http.client.IncompleteRead`) or decompression
   (`httplib2.FailedToDecompressContent`). The runner reconciles by reading
   the observed state and never repeats the import or patch.
+- On a chunked 2xx response (except 204), CPython's parser rejects an
+  overlong chunk size line, an overlong trailer line or too many trailers.
+  The adapter uses the same read-only recovery and never resends the write.
 - `execute(num_retries=0)` returns a non-mapping or a mapping with a non-string key.
 - The SDK receives an HTTP 2xx response for this request and its JSON deserializer
   raises `UnicodeDecodeError` while decoding that response body as UTF-8.
@@ -230,7 +233,21 @@ direct code paths from `HTTPResponse.read` to
 traceback tail does not qualify. Exception attributes, authentication refresh,
 shared reads, callbacks and SDK postprocessing cannot supply this evidence.
 
-Body failures, read-back failures after acknowledgement and retries for shared
+For chunk framing failures, the dedicated connection keeps a weak reference
+to the exact `HTTPResponse` returned by `getresponse()` until body processing
+ends. Recovery requires the direct reader and parser traceback for that same
+response and an explicit raise by the parser. A native stream can propagate
+the same exception at a call site without adding a Python frame. Stream and
+TLS errors, close errors, callbacks, old exceptions and other responses do
+not qualify under this rule.
+
+Some Python 3.12 patch releases enforce a trailer count limit and others
+accept the same response. The adapter adds no limit. If the parser accepts
+the body, normal response processing and verification still apply. On
+upgrades, recheck the parser call chain, the CPython raise instruction,
+the line and count limits and the SDK's response handling order.
+
+Other body failures, read-back failures after acknowledgement and retries for shared
 reads or authentication keep their existing handling. The same applies to
 other transport errors, complete HTTP responses (including 403, 429 and 500)
 and decode exceptions without the required evidence. A string-keyed import
@@ -240,7 +257,8 @@ For import recovery, the runner looks up the `iCalUID`. Recovery requires exactl
 
 For patch recovery, the runner gets the planned event ID. Recovery requires that ID, the desired state, and a nonempty string ETag. The new ETag may differ from the pre-write `If-Match` value. In either path, insufficient recovery evidence stops the run as `UNCERTAIN` with `write_outcome_uncertain` in the v1 journal. The runner never resends the mutation. A 412 on the verification GET is a read-back failure.
 
-Recovery verifies the observed state. Another writer may have produced it.
+Recovery verifies the observed state, including after a chunk parser error.
+Another writer may have produced it. Recovery cannot prove exactly-once delivery.
 The observation cannot establish which request applied the change or how many
 changes occurred.
 

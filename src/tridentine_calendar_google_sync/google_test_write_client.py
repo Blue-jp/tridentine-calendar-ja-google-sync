@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import dis
 import hmac
+import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import date as Date
 from functools import partial
-from http.client import BadStatusLine, HTTPException, HTTPResponse, IncompleteRead, ResponseNotReady
+from http.client import (
+    BadStatusLine,
+    HTTPException,
+    HTTPResponse,
+    IncompleteRead,
+    LineTooLong,
+    ResponseNotReady,
+)
 from types import CodeType
 from typing import Any, Protocol, TypeGuard, cast
 
@@ -140,6 +149,60 @@ def _raised_during_body_processing(error: Exception, httplib2: Any) -> bool:
     )
 
 
+def _response_code(name: str) -> CodeType | None:
+    return getattr(getattr(HTTPResponse, name, None), "__code__", None)
+
+
+_CHUNK_READ_PATH = tuple(
+    _response_code(name) for name in ("read", "_read_chunked", "_get_chunk_left")
+)
+_CHUNK_SIZE = _response_code("_read_next_chunk_size")
+_CHUNK_TRAILER = _response_code("_read_and_discard_trailer")
+
+
+def _raised_by_chunk_parser(error: Exception, httplib2: Any, conn: Any) -> bool:
+    """Match the current response's direct CPython chunk framing errors only."""
+    if type(error) is not LineTooLong and type(error) is not HTTPException:
+        return False
+    ref = conn._chunk_response
+    response = ref() if ref is not None else None
+    if type(response) is not HTTPResponse or response.status != conn.body_status:
+        return False
+
+    caught = error.__traceback__
+    request = caught.tb_next if caught is not None else None
+    if (
+        request is None
+        or request.tb_frame.f_code is not getattr(httplib2.Http._conn_request, "__code__", None)
+        or request.tb_frame.f_locals.get("conn") is not conn
+        or request.tb_frame.f_locals.get("response") is not response
+    ):
+        return False
+    trace = request.tb_next
+    for code in _CHUNK_READ_PATH:
+        if trace is None or trace.tb_frame.f_code is not code:
+            return False
+        if trace.tb_frame.f_locals.get("self") is not response:
+            return False
+        trace = trace.tb_next
+    if (
+        trace is None
+        or trace.tb_next is not None
+        or trace.tb_frame.f_locals.get("self") is not response
+    ):
+        return False
+    parser = trace.tb_frame.f_code
+    if parser is not _CHUNK_TRAILER and not (parser is _CHUNK_SIZE and type(error) is LineTooLong):
+        return False
+
+    # A native readline can propagate the same exception without a Python frame.
+    # Require an explicit raise here, never a call site or a bare re-raise.
+    return any(
+        op.offset == trace.tb_lasti and op.opname == "RAISE_VARARGS" and op.arg == 1
+        for op in dis.get_instructions(parser)
+    )
+
+
 @contextmanager
 def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     """Own one Calendar transport. The shared read and refresh transport stays intact."""
@@ -190,6 +253,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                 super().send(data)
 
             _receiving: HTTPResponse | None = None
+            _chunk_response: weakref.ReferenceType[HTTPResponse] | None = None
 
             def response_class(self, *args: Any, **kwargs: Any) -> HTTPResponse:
                 # Preserve the exact response type needed by the body failure checks.
@@ -216,6 +280,8 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         marker = no_recovery
                 else:
                     self.body_status = response.status if type(response) is HTTPResponse else None
+                    if type(response) is HTTPResponse and response.chunked:
+                        self._chunk_response = weakref.ref(response)
                     return response
                 finally:
                     self._receiving = None
@@ -231,8 +297,8 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     response, content = super()._conn_request(
                         conn, request_uri, verb, body, headers
                     )
-                except (IncompleteRead, httplib2.FailedToDecompressContent) as exc:
-                    if (
+                except (HTTPException, httplib2.FailedToDecompressContent) as exc:
+                    if not (
                         type(conn) is Connection
                         and claimed
                         and started
@@ -240,21 +306,29 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         and conn.body_status is not None
                         and 200 <= conn.body_status < 300
                         and conn.body_status != 204
-                        and _raised_during_body_processing(exc, httplib2)
                     ):
+                        raise
+                    if _raised_during_body_processing(exc, httplib2):
                         raise lost from None
-                    raise
-                # The body has been read and decompressed. Challenge parsing and
-                # SDK callbacks/error decoding can still fail or change the status.
-                if (
-                    type(conn) is Connection
-                    and claimed
-                    and started
-                    and verb == method
-                    and response.status in (401, 412)
-                ):
-                    rejection = response.status
-                return response, content
+                    if not _raised_by_chunk_parser(exc, httplib2, conn):
+                        raise
+                else:
+                    # The body has been read and decompressed. Challenge parsing and
+                    # SDK callbacks/error decoding can still fail or change the status.
+                    if (
+                        type(conn) is Connection
+                        and claimed
+                        and started
+                        and verb == method
+                        and response.status in (401, 412)
+                    ):
+                        rejection = response.status
+                    return response, content
+                finally:
+                    if type(conn) is Connection:
+                        conn._chunk_response = None
+                # Leave the parser exception behind before raising the per-request marker.
+                raise lost
 
         source = shared.http
         owned = MutationHttp(

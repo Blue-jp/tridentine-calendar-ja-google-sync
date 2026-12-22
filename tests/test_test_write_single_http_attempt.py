@@ -10,8 +10,11 @@ import ssl
 import traceback
 import weakref
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
+from functools import partial
 from http.client import (
+    _MAXHEADERS,
+    _MAXLINE,
     HTTPConnection,
     HTTPException,
     HTTPResponse,
@@ -1321,6 +1324,369 @@ def test_getresponse_scope(tmp_path, monkeypatch, stage):
     if stage != "read":
         _assert_detached(wire.last_error)
     _evidence(tmp_path, result)
+
+
+def _chunk_reply(status, data, kind, *, over=True):
+    """Finite wire bytes. MAXLINE includes the terminating CRLF."""
+
+    def padded(prefix):
+        return prefix.ljust(_MAXLINE + int(over) - 2, b"a") + b"\r\n"
+
+    raw = f"HTTP/1.1 {status} Synthetic\r\nTransfer-Encoding: chunked\r\n\r\n".encode()
+    if data:
+        raw += f"{len(data):x}\r\n".encode() + data + b"\r\n"
+    raw += padded(b"0;ext=") if kind == "size" else b"0\r\n"
+    if kind == "trailer":
+        raw += padded(b"X-Test: ")
+    elif kind == "count":
+        raw += b"X-Test: 1\r\n" * (_MAXHEADERS + int(over))
+    return raw + b"\r\n"
+
+
+def _standard_chunk_read(payload):
+    sock = SimpleNamespace(makefile=lambda *args: io.BytesIO(payload))
+    with HTTPResponse(sock) as response:
+        response.begin()
+        return response.read()
+
+
+def _counts_trailers():
+    # Probe the unmodified parser independently of the adapter and its recovery result.
+    try:
+        data = _standard_chunk_read(_chunk_reply(200, b"{}", "count"))
+    except HTTPException as exc:
+        assert type(exc) is HTTPException
+        return True
+    assert data == b"{}"
+    return False
+
+
+def _track_chunk_response(wire):
+    refs = []
+
+    class Stream(io.BytesIO):
+        def readline(self, *args, **kwargs):
+            if not refs:
+                response = wire.mutation_sockets[0].connection._receiving
+                assert type(response) is HTTPResponse
+                refs.append(weakref.ref(response))
+            return super().readline(*args, **kwargs)
+
+    wire.response_stream = Stream
+    return refs
+
+
+def _assert_chunk_released(wire, refs):
+    sock = wire.mutation_sockets[0]
+    assert sock.closed and sock.connection.sock is None
+    assert sock.connection._receiving is None
+    assert getattr(sock.connection, "_chunk_response", None) is None
+    assert all(req.postproc is original for req, original in wire.requests)
+    gc.collect()
+    assert len(refs) == 1 and refs[0]() is None
+
+
+@pytest.mark.parametrize("normal", [False, True], ids=["dedicated", "normal"])
+@pytest.mark.parametrize(
+    ("status", "kind", "late"),
+    [
+        (200, "size", False),
+        (201, "size", True),
+        (202, "trailer", False),
+        (299, "trailer", True),
+        (200, "count", True),
+    ],
+)
+def test_chunk_parser_origin(tmp_path, monkeypatch, update, normal, status, kind, late):
+    inputs = _normal_inputs(tmp_path, update) if normal else None
+    wire = _setup(tmp_path, monkeypatch, update, "normal", inputs=inputs)
+    service = _BodyService(wire, "eof")
+    service.events = [wire.items[0]] if update else []
+    data = json.dumps(wire.desired).encode() if late else b""
+    payload = _chunk_reply(status, data, kind)
+    rejected = kind != "count" or _counts_trailers()
+    if rejected:
+        with pytest.raises(HTTPException) as error:
+            _standard_chunk_read(payload)
+        assert type(error.value) is (HTTPException if kind == "count" else LineTooLong)
+    else:
+        # A parser without a trailer count limit returns the JSON normally.
+        assert _standard_chunk_read(payload) == data
+        wire.read = service.preflight
+
+    refs = _track_chunk_response(wire)
+    apply = wire.mutate
+
+    def reply():
+        apply()
+        return payload
+
+    wire.mutate = reply
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == wire.final_get == 1
+    assert result.api_call_count == 3 + int(update)
+    assert wire.mutation_sockets[0].connection.body_status == status
+    if rejected:
+        assert wire.sdk_errors == ["_InterruptedSend"]
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    else:
+        assert not wire.sdk_errors and not wire.classified
+        assert result.success and result.read_back_verified and not result.recovered_after_uncertain
+        assert wire.order[-1] == "get"
+        _evidence(tmp_path, result)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("kind", ["plain", "size", "trailer", "count"])
+def test_chunk_parser_at_limit(tmp_path, monkeypatch, update, kind):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    data = json.dumps(wire.desired).encode()
+    payload = _chunk_reply(200, data, kind, over=False)
+    assert _standard_chunk_read(payload) == data
+    refs = _track_chunk_response(wire)
+    wire.mutate = lambda: payload
+    result = wire.execute()
+    wire.check(result)
+    assert wire.final_get == 1 and wire.order[-1] == "get"
+    assert not wire.sdk_errors and not wire.classified
+    assert result.success and result.read_back_verified and not result.recovered_after_uncertain
+    assert result.journal.entries[-1].phase.value == "read_back"
+    _evidence(tmp_path, result)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("update", "outcome"),
+    [
+        (False, "unchanged"),
+        (True, "unchanged"),
+        (False, "other"),
+        (True, "other"),
+        (True, "mismatch"),
+        (False, "missing-id"),
+        (True, "wrong-id"),
+        (True, "missing-etag"),
+        (False, "colorId"),
+        (True, "eventLabelId"),
+        (True, "read-failed"),
+        (False, "applied-and-other"),
+        (False, "same-id"),
+        (False, "second-page-failed"),
+        (False, "budget"),
+    ],
+)
+def test_chunk_parser_reconciliation(tmp_path, monkeypatch, update, outcome):
+    case = "budget-lookup" if outcome == "budget" else "normal"
+    wire = _setup(tmp_path, monkeypatch, update, case)
+    service = _BodyService(wire, "eof", outcome=outcome)
+    refs = _track_chunk_response(wire)
+    apply = wire.mutate
+
+    def reply():
+        apply()
+        if outcome == "same-id":
+            service.events.append(dict(service.events[0]))
+        return _chunk_reply(200, b"", "trailer")
+
+    wire.mutate = reply
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == int(outcome not in {"unchanged", "other"})
+    if outcome == "other":
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+    if outcome == "unchanged":
+        assert service.events == wire.items
+    assert wire.final_get == (2 if outcome == "second-page-failed" else 1)
+    assert result.api_call_count == (
+        10 if outcome == "budget" else 2 + int(update) + wire.final_get
+    )
+    # Recovery proves a matching observation only, with no writer or exactly-once guarantee.
+    recovered = outcome == "other"
+    duplicate = outcome in {"applied-and-other", "same-id"}
+    if duplicate:
+        _assert_duplicate_stop(result.journal)
+    code = "duplicate_identity" if duplicate else "write_outcome_uncertain"
+    _check_reconciliation(
+        tmp_path, wire, result, recovered=recovered, code=None if recovered else code
+    )
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("status", [204, 302, 401, 403, 412, 429, 500])
+def test_chunk_parser_excluded_status(tmp_path, monkeypatch, update, status):
+    wire = _setup(tmp_path, monkeypatch, update, "normal")
+    wire.mutate = lambda: _chunk_reply(status, b"", "size")
+    result = wire.execute()
+    wire.check(result)
+    assert wire.sdk_errors == ["LineTooLong"]
+    assert wire.final_get == 0 and result.state.value == "failed"
+    assert result.safe_findings == ("unknown",)
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+def _native_readline(error):
+    # A closed generator throws immediately. This callable adds no Python frame
+    # below the parser's readline call, unlike a Python function raising error.
+    generator = (value for value in ())
+    generator.close()
+    return defaultdict(partial(generator.throw, error)).__getitem__
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "native-size",
+        "native-trailer",
+        "native-count",
+        "foreign",
+        "prior-size",
+        "prior-count",
+        "line",
+        "http",
+        "subclass",
+        "tls",
+        "os",
+        "close",
+    ],
+)
+def test_chunk_parser_wrong_origin(tmp_path, monkeypatch, kind):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    foreign = _chunk_reply(200, b"", "size")
+    error = LineTooLong(_PRIVATE)
+    if kind.startswith("prior-"):
+        if kind == "prior-count":
+            foreign = _reply(200, headers="X-Test: 1\r\n" * (_MAXHEADERS + 1))
+        with pytest.raises(HTTPException) as caught:
+            _standard_chunk_read(foreign)
+        error = caught.value
+        assert type(error) is (HTTPException if kind == "prior-count" else LineTooLong)
+    elif kind in {"http", "native-count"}:
+        error = HTTPException(_PRIVATE)
+    elif kind == "subclass":
+        error = UnknownProtocol(_PRIVATE)
+    elif kind == "tls":
+        error = ssl.SSLEOFError(_PRIVATE)
+    elif kind == "os":
+        error = OSError(_PRIVATE)
+
+    class Stream(io.BytesIO):
+        def readline(self, *args, **kwargs):
+            if wire.mutation_sockets[0].connection.body_status is not None:
+                if kind == "foreign":
+                    return _standard_chunk_read(foreign)
+                if kind != "close" and not kind.startswith("native-"):
+                    raise error
+            line = super().readline(*args, **kwargs)
+            if (kind == "native-size" and line == b"\r\n") or (
+                kind in {"native-trailer", "native-count"} and line == b"0\r\n"
+            ):
+                self.readline = _native_readline(error)
+            return line
+
+        def close(self):
+            if not self.closed:
+                super().close()
+                if kind == "close":
+                    raise error
+
+    wire.mutate = lambda: _chunk_reply(200, b"", "plain")
+    wire.response_stream = Stream
+    result = wire.execute()
+    wire.check(result)
+    assert wire.sdk_errors == [type(error).__name__]
+    assert wire.final_get == 0 and result.state.value == "failed"
+    assert result.safe_findings == ("unknown",) and not result.recovered_after_uncertain
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("stage", ["before", "refresh", "callback", "postproc", "read", "lookup"])
+def test_chunk_parser_other_stages(tmp_path, monkeypatch, stage):
+    from googleapiclient.model import JsonModel
+
+    wire = _setup(tmp_path, monkeypatch, True, "refresh" if stage == "refresh" else "normal")
+    payload = _chunk_reply(200, b"", "size")
+    seen = []
+
+    def fail(*args):
+        seen.append(stage)
+        return _standard_chunk_read(payload)
+
+    if stage == "before":
+        original = wire.credentials.before_request
+
+        def before(request, method, url, headers):
+            if method == wire.method:
+                fail()
+            original(request, method, url, headers)
+
+        wire.credentials.before_request = before
+    elif stage == "refresh":
+        wire.credentials.refresh = fail
+    elif stage == "callback":
+        wire.callback = fail
+    elif stage == "postproc":
+        deserialize = JsonModel.deserialize
+
+        def process(model, content):
+            if wire.completed:
+                fail()
+            return deserialize(model, content)
+
+        monkeypatch.setattr(JsonModel, "deserialize", process)
+    else:
+        read = wire.read
+
+        def get(path):
+            if wire.completed:
+                wire.final_get += 1
+                return payload
+            return read(path)
+
+        wire.read = get
+        if stage == "lookup":
+            wire.mutate = lambda: b""
+
+    result = wire.execute()
+    sent = stage not in {"before", "refresh"}
+    assert seen == ([] if stage in {"read", "lookup"} else [stage])
+    assert wire.started == wire.completed == result.mutation_attempt_count == int(sent)
+    assert wire.reconnects == result.mutation_retry_count == 0
+    assert wire.final_get == int(stage in {"read", "lookup"})
+    assert not result.success and not result.recovered_after_uncertain
+    if wire.last_error:
+        _assert_detached(wire.last_error)
+    if stage == "lookup":
+        _check_reconciliation(
+            tmp_path, wire, result, recovered=False, code="write_outcome_uncertain"
+        )
+    else:
+        phase = "read_back" if stage == "read" else "mutation" if sent else "preflight"
+        assert result.state.value == "failed" and result.journal.entries[-1].phase.value == phase
+        _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_chunk_parser_interrupt(tmp_path, monkeypatch, interrupt):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    refs = _track_chunk_response(wire)
+    tracked = wire.response_stream
+
+    class Interrupted(tracked):
+        def readline(self, *args, **kwargs):
+            if wire.mutation_sockets[0].connection.body_status is not None:
+                raise interrupt()
+            return super().readline(*args, **kwargs)
+
+    wire.response_stream = Interrupted
+    wire.mutate = lambda: _chunk_reply(200, b"", "plain")
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert wire.started == wire.completed == 1 and wire.final_get == wire.reconnects == 0
+    _assert_chunk_released(wire, refs)
 
 
 @pytest.mark.parametrize(
