@@ -20,6 +20,7 @@ from http.client import (
     HTTPResponse,
     IncompleteRead,
     LineTooLong,
+    RemoteDisconnected,
     ResponseNotReady,
     UnknownProtocol,
 )
@@ -1911,6 +1912,259 @@ def test_prior_body_error_during_another_response(tmp_path, monkeypatch, kind):
     assert type(wire.last_error) is SafeGoogleError
     _assert_detached(wire.last_error)
     _evidence(tmp_path, result)
+
+
+def _body_exchange(tmp_path, monkeypatch, operation, status, outcome="other", framing="length"):
+    patch = operation == "update"
+    inputs = None if operation == "bootstrap" else _normal_inputs(tmp_path, patch)
+    wire = _setup(tmp_path, monkeypatch, patch, "normal", inputs=inputs)
+    service = _BodyService(wire, "eof", status=status, outcome=outcome)
+    service.events = [wire.items[0]] if patch else []
+    challenge = 'WWW-Authenticate: Bearer realm="test"\r\n' if status == 401 else ""
+
+    def reply():
+        service.mutate()
+        if framing == "length":
+            return _reply(status, headers=challenge)
+        head = f"HTTP/1.1 {status} Synthetic\r\n{challenge}".encode()
+        if framing == "eof":
+            return head + b"Connection: close\r\n\r\n{}"
+        return head + b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Test: 1\r\n\r\n"
+
+    wire.mutate = reply
+    return wire, service
+
+
+def _interrupt_body(wire, status, failure, stage="body"):
+    refs = _track_chunk_response(wire)
+    seen = []
+
+    class Stream(wire.response_stream):
+        def interrupt(self):
+            conn = wire.mutation_sockets[0].connection
+            response = refs[0]()
+            assert conn._receiving is None and conn.body_status == response.status == status
+            assert response.fp is (None if stage == "close" else self)
+            seen.append(stage)
+            raise failure(_PRIVATE)
+
+        def read(self, *args):
+            if stage == "body":
+                assert super().read(1) == b"{"
+                self.interrupt()
+            return super().read(*args)
+
+        def readline(self, *args):
+            line = super().readline(*args)
+            if (stage == "size" and line == b"2\r\n") or (
+                stage == "trailer" and line == b"X-Test: 1\r\n"
+            ):
+                self.interrupt()
+            return line
+
+        def close(self):
+            if not self.closed:
+                super().close()
+                if stage == "close":
+                    self.interrupt()
+
+    wire.response_stream = Stream
+    return refs, seen
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize("status", [401, 412])
+@pytest.mark.parametrize("failure", [ConnectionResetError, TimeoutError])
+def test_incomplete_refusal_competing_writer(tmp_path, monkeypatch, operation, status, failure):
+    # Import does not send If-Match. Its 412 is a synthetic adapter boundary.
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status)
+    refs, seen = _interrupt_body(wire, status, failure)
+    result = wire.execute()
+    assert seen == ["body"]
+    assert service.applied == 0 and service.events == [{**wire.desired, "etag": "other-version"}]
+    _assert_partial_stop(tmp_path, wire, result, service)
+    assert result.api_call_count == 2 + int(operation == "update")
+    assert wire.sdk_errors == ["_InterruptedSend"]
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("status", "framing", "stage", "failure"),
+    [
+        (401, "length", "body", RemoteDisconnected),
+        (412, "length", "body", RemoteDisconnected),
+        (412, "eof", "body", ConnectionAbortedError),
+        (401, "chunked", "body", BrokenPipeError),
+        (401, "chunked", "size", ConnectionResetError),
+        (412, "chunked", "trailer", TimeoutError),
+        (401, "length", "close", ConnectionResetError),
+        (412, "chunked", "close", TimeoutError),
+        (401, "length", "body", OSError),
+        (412, "length", "body", OSError),
+    ],
+)
+def test_refusal_read_boundaries(tmp_path, monkeypatch, status, framing, stage, failure):
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", status, framing=framing)
+    refs, seen = _interrupt_body(wire, status, failure, stage)
+    result = wire.execute()
+    assert seen == [stage]
+    assert wire.sdk_errors == ["OSError" if failure is OSError else "_InterruptedSend"]
+    _assert_partial_stop(tmp_path, wire, result, service)
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("outcome", ["unchanged", "different", "others-only"])
+def test_refusal_read_never_searches_uid(tmp_path, monkeypatch, outcome):
+    wire, service = _body_exchange(
+        tmp_path, monkeypatch, "bootstrap", 401, "unchanged" if outcome == "different" else outcome
+    )
+    if outcome == "different":
+        reply = wire.mutate
+
+        def competing_write():
+            payload = reply()
+            service.events = [{**wire.desired, "summary": "different", "etag": "other-version"}]
+            return payload
+
+        wire.mutate = competing_write
+    _, seen = _interrupt_body(wire, 401, TimeoutError)
+    result = wire.execute()
+    assert seen == ["body"]
+    assert len(service.events) == {"unchanged": 0, "different": 1, "others-only": 2}[outcome]
+    assert all(event["iCalUID"] == wire.desired["iCalUID"] for event in service.events)
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize(
+    ("operation", "status", "failure"),
+    [
+        ("add", 200, ConnectionResetError),
+        ("bootstrap", 201, TimeoutError),
+        ("update", 200, TimeoutError),
+        ("update", 200, ConnectionResetError),
+        ("bootstrap", 200, RemoteDisconnected),
+    ],
+)
+def test_success_read_connection_error(tmp_path, monkeypatch, operation, status, failure):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status, "applied")
+    _, seen = _interrupt_body(wire, status, failure)
+    result = wire.execute()
+    wire.check(result)
+    assert seen == ["body"] and service.applied == 1
+    assert wire.sdk_errors == [failure.__name__]
+    reason = "timeout" if failure is TimeoutError else "transport_error"
+    assert wire.classified[0][:3] == (None, reason, True)
+    assert wire.final_get == 1 and wire.order[-1] == ("get" if operation == "update" else "uid")
+    assert result.success and result.read_back_verified and result.recovered_after_uncertain
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("kind", ["status", "different-reader", "nested-reader"])
+def test_refusal_read_wrong_origin(tmp_path, monkeypatch, kind):
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 401)
+    refs = _track_chunk_response(wire)
+    observed = []
+
+    class Other(io.BytesIO):
+        def read(self, *args):
+            observed.append("foreign")
+            raise TimeoutError(_PRIVATE)
+
+    class Stream(wire.response_stream):
+        def readline(self, *args):
+            line = super().readline(*args)
+            if kind == "different-reader" and line == b"\r\n":
+                refs[0]().read = foreign.read
+            return line
+
+        def read(self, *args):
+            if kind == "nested-reader":
+                return foreign.read()
+            assert wire.mutation_sockets[0].connection.body_status == refs[0]().status == 401
+            refs[0]().status = 412
+            observed.append("status")
+            raise TimeoutError(_PRIVATE)
+
+    wire.response_stream = Stream
+    with HTTPResponse(SimpleNamespace(makefile=lambda *args: Other(_reply(401)))) as foreign:
+        foreign.begin()
+        result = wire.execute()
+    wire.check(result)
+    assert observed == ["status" if kind == "status" else "foreign"]
+    assert wire.sdk_errors == ["TimeoutError"] and wire.classified[0][:3] == (None, "timeout", True)
+    assert wire.final_get == 1 and result.recovered_after_uncertain
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("stage", ["body", "callback"])
+def test_refusal_read_reused_disconnect(tmp_path, monkeypatch, stage):
+    prior = RemoteDisconnected(_PRIVATE)
+    with monkeypatch.context() as first:
+        wire, _ = _body_exchange(tmp_path, first, "bootstrap", 401)
+        _, seen = _interrupt_body(wire, 401, lambda _: prior)
+        result = wire.execute()
+        wire.check(result)
+        assert seen == ["body"] and prior.__traceback__ is not None
+        assert result.safe_findings == ("unknown",) and wire.final_get == 0
+
+    if stage == "body":
+        wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", 412)
+        _, seen = _interrupt_body(wire, 412, lambda _: prior)
+        result = wire.execute()
+        assert seen == ["body"] and wire.sdk_errors == ["_InterruptedSend"]
+        _assert_partial_stop(tmp_path, wire, result, service)
+    else:
+        wire = _setup(tmp_path, monkeypatch, False, "normal")
+
+        def callback(response):
+            assert response.status == 200
+            raise prior
+
+        wire.callback = callback
+        result = wire.execute()
+        wire.check(result)
+        assert wire.sdk_errors == ["RemoteDisconnected"]
+        assert wire.classified[0][:3] == (None, "transport_error", True)
+        assert wire.final_get == 1 and result.recovered_after_uncertain
+        _assert_detached(wire.last_error)
+        _evidence(tmp_path, result)
+
+
+def test_disconnect_before_response_return(tmp_path, monkeypatch):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    seen = []
+
+    class Stream(io.BytesIO):
+        def readline(self, *args):
+            conn = wire.mutation_sockets[0].connection
+            assert conn._receiving is not None and conn.body_status is None
+            seen.append("status")
+            raise RemoteDisconnected(_PRIVATE)
+
+    wire.response_stream = Stream
+    result = wire.execute()
+    wire.check(result)
+    assert seen == ["status"] and wire.sdk_errors == ["_InterruptedSend"]
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+
+
+@pytest.mark.parametrize("interrupt", [None, KeyboardInterrupt, SystemExit])
+def test_refusal_read_lifetime(tmp_path, monkeypatch, interrupt):
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 401)
+    if interrupt is None:
+        refs = _track_chunk_response(wire)
+        _assert_refusal(tmp_path, wire, 401)
+    else:
+        refs, seen = _interrupt_body(wire, 401, interrupt)
+        with pytest.raises(interrupt):
+            wire.execute()
+        assert seen == ["body"] and wire.started == wire.completed == 1
+        assert wire.final_get == wire.reconnects == 0
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
 
 
 @pytest.mark.parametrize("status", [401, 412])
