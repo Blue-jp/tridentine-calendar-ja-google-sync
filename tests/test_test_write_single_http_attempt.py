@@ -1324,6 +1324,11 @@ def test_getresponse_scope(tmp_path, monkeypatch, stage):
     sent = int(stage != "connect")
     assert wire.started == wire.completed == result.mutation_attempt_count == sent
     assert wire.reconnects == result.mutation_retry_count == 0
+    if stage == "body":
+        wire.check(result)
+        assert wire.final_get == 1
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+        return
     assert result.state.value == "failed" and not result.recovered_after_uncertain
     phase = {"connect": "preflight", "read": "read_back"}.get(stage, "mutation")
     assert result.journal.entries[-1].phase.value == phase
@@ -1387,6 +1392,7 @@ def _assert_chunk_released(wire, refs):
     assert sock.closed and sock.connection.sock is None
     assert sock.connection._receiving is None
     assert getattr(sock.connection, "_chunk_response", None) is None
+    assert getattr(sock.connection, "_success_response", None) is None
     assert all(req.postproc is original for req, original in wire.requests)
     gc.collect()
     assert len(refs) == 1 and refs[0]() is None
@@ -1602,6 +1608,11 @@ def test_chunk_parser_wrong_origin(tmp_path, monkeypatch, kind):
     wire.response_stream = Stream
     result = wire.execute()
     wire.check(result)
+    if kind in ("tls", "os"):
+        # These are stream failures, not framing errors raised by the parser.
+        assert wire.sdk_errors == ["_InterruptedSend"] and wire.final_get == 1
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+        return
     assert wire.sdk_errors == [type(error).__name__]
     assert wire.final_get == 0 and result.state.value == "failed"
     assert result.safe_findings == ("unknown",) and not result.recovered_after_uncertain
@@ -1975,6 +1986,241 @@ def _interrupt_body(wire, status, failure, stage="body"):
 
     wire.response_stream = Stream
     return refs, seen
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize("failure", [ssl.SSLEOFError, OSError])
+def test_success_body_oserror_applied(tmp_path, monkeypatch, operation, failure):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, 200, "applied")
+    refs, seen = _interrupt_body(wire, 200, failure)
+    result = wire.execute()
+    wire.check(result)
+    assert seen == ["body"] and service.applied == 1
+    assert wire.reads - wire.final_get == 1 + int(operation == "update")
+    assert wire.final_get == 1 and result.api_call_count == 3 + int(operation == "update")
+    assert wire.order == (
+        ["list", "get", "patch", "get"] if operation == "update" else ["list", "import", "uid"]
+    )
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("framing", "stage", "failure"),
+    [
+        ("eof", "body", OSError),
+        ("chunked", "body", ssl.SSLEOFError),
+        ("chunked", "size", OSError),
+        ("chunked", "trailer", ssl.SSLEOFError),
+        ("length", "close", ssl.SSLEOFError),
+        ("chunked", "close", OSError),
+    ],
+)
+def test_success_body_oserror_stream(tmp_path, monkeypatch, framing, stage, failure):
+    wire, service = _body_exchange(tmp_path, monkeypatch, "add", 201, "applied", framing)
+    refs, seen = _interrupt_body(wire, 201, failure, stage)
+    result = wire.execute()
+    wire.check(result)
+    assert seen == [stage] and service.applied == 1 and wire.final_get == 1
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("operation", "outcome"),
+    [
+        ("add", "unchanged"),
+        ("update", "unchanged"),
+        ("bootstrap", "mismatch"),
+        ("add", "missing-id"),
+        ("update", "wrong-id"),
+        ("update", "missing-etag"),
+        ("bootstrap", "duplicate"),
+        ("add", "second-page-failed"),
+        ("update", "read-failed"),
+        ("add", "other"),
+        ("update", "other"),
+    ],
+)
+def test_success_body_oserror_reconciliation(tmp_path, monkeypatch, operation, outcome):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, 200, outcome)
+    refs, seen = _interrupt_body(wire, 200, ssl.SSLEOFError)
+    result = wire.execute()
+    wire.check(result)
+    assert seen == ["body"] and service.applied == int(outcome not in ("unchanged", "other"))
+    assert wire.final_get == 1 + int(outcome == "second-page-failed")
+    if outcome == "other":
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    else:
+        if outcome == "unchanged" and operation == "add":
+            assert not service.events
+        code = "duplicate_identity" if outcome == "duplicate" else "write_outcome_uncertain"
+        _check_reconciliation(tmp_path, wire, result, recovered=False, code=code)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("kind", ["direct", "nested", "status"])
+def test_success_body_oserror_wrong_response(tmp_path, monkeypatch, kind):
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 200, "applied")
+    refs = _track_chunk_response(wire)
+    seen = []
+
+    class Other(io.BytesIO):
+        def read(self, *args):
+            seen.append("other")
+            raise ssl.SSLEOFError(_PRIVATE)
+
+    class Stream(wire.response_stream):
+        def readline(self, *args):
+            line = super().readline(*args)
+            if kind == "direct" and line == b"\r\n":
+                refs[0]().read = foreign.read
+            return line
+
+        def read(self, *args):
+            if kind == "nested":
+                return foreign.read()
+            assert wire.mutation_sockets[0].connection.body_status == refs[0]().status == 200
+            refs[0]().status = 201
+            seen.append("status")
+            raise OSError(_PRIVATE)
+
+    wire.response_stream = Stream
+    with HTTPResponse(SimpleNamespace(makefile=lambda *args: Other(_reply(200)))) as foreign:
+        foreign.begin()
+        result = wire.execute()
+    assert seen == ["status" if kind == "status" else "other"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("stage", ["body", "callback"])
+def test_success_body_oserror_previous_request(tmp_path, monkeypatch, stage):
+    error = OSError(_PRIVATE)
+    with monkeypatch.context() as first:
+        wire, _ = _body_exchange(tmp_path, first, "bootstrap", 200, "applied")
+        refs, seen = _interrupt_body(wire, 200, lambda _: error)
+        result = wire.execute()
+        wire.check(result)
+        assert seen == ["body"] and error.__traceback__ is not None
+        (tmp_path / "first").mkdir()
+        _check_reconciliation(tmp_path / "first", wire, result, recovered=True)
+
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 200, "applied")
+    if stage == "body":
+        _, seen = _interrupt_body(wire, 200, lambda _: error)
+    else:
+
+        def callback(response):
+            assert response.status == 200
+            raise error
+
+        wire.callback = callback
+    result = wire.execute()
+    assert wire.sdk_errors == ["OSError"]
+    if stage == "body":
+        assert seen == ["body"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    error.__traceback__ = None
+    gc.collect()
+    assert refs[0]() is None
+
+
+@pytest.mark.parametrize("status", [204, 401, 403, 412, 429, 500, 502, 503, 504])
+def test_success_body_oserror_excluded_status(tmp_path, monkeypatch, status):
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", status)
+    stage = "close" if status == 204 else "body"
+    refs, seen = _interrupt_body(wire, status, OSError, stage)
+    result = wire.execute()
+    assert seen == [stage] and service.applied == 0
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("failure", [PermissionError, ssl.SSLError, FileNotFoundError])
+def test_success_body_oserror_other_type(tmp_path, monkeypatch, failure):
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 200, "applied")
+    refs, seen = _interrupt_body(wire, 200, failure)
+    result = wire.execute()
+    assert seen == ["body"] and wire.sdk_errors == [failure.__name__]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError])
+def test_success_body_oserror_owned_close(tmp_path, monkeypatch, failure):
+    calls = _fail_owned_close(monkeypatch, failure)
+    wire, service = _body_exchange(tmp_path, monkeypatch, "update", 200, "applied")
+    refs, seen = _interrupt_body(wire, 200, ssl.SSLEOFError)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and seen == ["body"] and service.applied == 1
+    if failure is RuntimeError:
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    else:
+        wire.check(result)
+        assert wire.final_get == 1
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("interrupt", [None, KeyboardInterrupt, SystemExit])
+def test_success_body_oserror_lifetime(tmp_path, monkeypatch, interrupt):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    if interrupt is None:
+        refs = _track_chunk_response(wire)
+        result = wire.execute()
+        wire.check(result)
+        assert result.read_back_verified and not result.recovered_after_uncertain
+    else:
+        refs, seen = _interrupt_body(wire, 200, interrupt)
+        with pytest.raises(interrupt):
+            wire.execute()
+        assert seen == ["body"] and wire.completed == wire.started == 1
+        assert wire.final_get == wire.reconnects == 0
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("stage", ["refresh", "preflight", "read-back", "lookup"])
+def test_success_body_oserror_other_stages(tmp_path, monkeypatch, stage):
+    wire = _setup(tmp_path, monkeypatch, True, "normal")
+    seen = []
+
+    def fail(*args):
+        seen.append(stage)
+        raise ssl.SSLEOFError(_PRIVATE)
+
+    if stage == "refresh":
+        wire.case = "refresh"
+        monkeypatch.setattr(wire.credentials, "refresh", fail)
+    else:
+        if stage == "lookup":
+            _interrupt_body(wire, 200, OSError)
+        read = wire.read
+
+        def read_event(path):
+            if stage == "preflight" or wire.completed:
+                if wire.completed:
+                    wire.final_get += 1
+                fail()
+            return read(path)
+
+        wire.read = read_event
+
+    result = wire.execute()
+    sent = stage in ("read-back", "lookup")
+    assert seen == [stage]
+    assert wire.completed == wire.started == result.mutation_attempt_count == int(sent)
+    assert result.mutation_retry_count == wire.reconnects == 0
+    assert wire.final_get == int(sent)
+    if stage == "lookup":
+        _check_reconciliation(
+            tmp_path, wire, result, recovered=False, code="write_outcome_uncertain"
+        )
+    else:
+        assert result.state.value == "failed" and not result.recovered_after_uncertain
+        assert result.journal.entries[-1].phase.value == ("read_back" if sent else "preflight")
+        _evidence(tmp_path, result)
 
 
 @pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])

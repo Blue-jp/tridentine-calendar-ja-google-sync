@@ -204,6 +204,9 @@ uses the same recovery reads as for a lost response in the following cases.
   (`http.client.IncompleteRead`) or decompression
   (`httplib2.FailedToDecompressContent`). The runner reconciles by reading
   the observed state and never repeats the import or patch.
+- Reading this request's 2xx body (except 204) raises exactly `ssl.SSLEOFError`
+  or exactly `OSError`. The runner uses read-only reconciliation without
+  resending the mutation, even though the public retry hint is false.
 - On a chunked 2xx response (except 204), CPython's parser rejects an
   overlong chunk size line, an overlong trailer line or too many trailers.
   The adapter uses the same read-only recovery and never resends the write.
@@ -282,6 +285,25 @@ accept the same response. The adapter adds no limit. If the parser accepts
 the body, normal response processing and verification still apply. On
 upgrades, recheck the parser call chain, the CPython raise instruction,
 the line and count limits and the SDK's response handling order.
+
+The stream interruption rule is separate from the chunk parser rule. After
+the dedicated connection starts sending the claimed POST or PATCH, it keeps
+a weak reference to the exact successful `HTTPResponse` until body processing
+ends. The saved and current status must agree. The traceback must connect
+httplib2's `_conn_request` on that connection directly to `read()` on that
+response. Another response's read, including a nested read, or an older
+traceback tail disqualifies the error. The check covers fixed-length and
+EOF-delimited bodies, chunk data, size lines and trailers. If `fp.close()`
+fails inside `read()`, the caller still receives no body, so the same rule
+applies even after `fp` is cleared.
+
+This rule does not extend to other `OSError` subclasses. Connection errors
+and timeouts retain their existing handling. It does not apply to setup,
+authentication, shared reads, SDK callbacks, refusals or closing the dedicated
+transport. A separate non-`OSError` failure closing that transport can still
+supersede an unconfirmed write outcome when no refusal or interrupt is
+protected. Recheck response identity, the live read stack and stream cleanup
+when upgrading Python or the HTTP libraries.
 
 Other body failures, read-back failures after acknowledgement and retries for shared
 reads or authentication keep their existing handling. The same applies to
