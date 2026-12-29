@@ -223,7 +223,25 @@ outside this handler. For 401 and 412, `IncompleteRead` and
 without a recovery read. Only a complete 401 or 412 receives the confirmed
 refusal classification described above.
 
-The adapter checks the raising functions within httplib2's `Http._conn_request`
+The same stop applies when a `ConnectionError` or `TimeoutError` (including
+subclasses) interrupts `HTTPResponse.read()` on this mutation's 401 or 412.
+This includes closing the body stream inside `read()`, even if the response
+has already cleared `fp`. Closing the dedicated transport after a confirmed
+refusal leaves that refusal intact. The runner performs neither a recovery
+lookup nor a normal read-back. A matching event could come from another
+writer. `FAILED` does not prove the remote state was unchanged.
+
+The dedicated connection holds a weak reference to the returned refusal
+response through body processing. The adapter checks the saved status and
+the current calls from httplib2's `_conn_request` to that same response's
+`read()`. A nested read of another response cannot supply this evidence.
+If a stream raises an old exception again, only the current call chain
+counts. On Python or SDK upgrades, recheck these frame and response
+identities, stream finalization and the exception hierarchy, including
+`RemoteDisconnected` (both `ConnectionError` and `HTTPException`).
+The existing recovery rules for 2xx responses are unchanged.
+
+For 2xx recovery, the adapter checks the raising functions in `Http._conn_request`
 because the same exception types can arise outside this response. On Python
 or SDK upgrades, recheck the response factory, interim responses, status
 assignment, version checks and the header/body boundary. Also recheck the
