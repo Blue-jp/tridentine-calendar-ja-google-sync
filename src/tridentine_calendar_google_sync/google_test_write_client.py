@@ -5,6 +5,7 @@ from __future__ import annotations
 import dis
 import hmac
 import json
+import ssl
 import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -287,13 +288,22 @@ def _raised_by_chunk_parser(error: Exception, httplib2: Any, conn: Any) -> bool:
 
 def _interrupted_refusal_read(error: Exception, httplib2: Any, conn: Any) -> bool:
     """Check the live read of this connection's incomplete refusal."""
-    ref = conn._refusal_response
+    return conn.body_status in _REFUSAL_STATUSES and _interrupted_response_read(
+        error, httplib2, conn, conn._refusal_response, allow_prior=True
+    )
+
+
+def _interrupted_response_read(
+    error: Exception,
+    httplib2: Any,
+    conn: Any,
+    ref: weakref.ReferenceType[HTTPResponse] | None,
+    *,
+    allow_prior: bool,
+) -> bool:
+    """Require a direct read of the exact response returned on this connection."""
     response = ref() if ref is not None else None
-    if (
-        type(response) is not HTTPResponse
-        or conn.body_status not in _REFUSAL_STATUSES
-        or response.status != conn.body_status
-    ):
+    if type(response) is not HTTPResponse or response.status != conn.body_status:
         return False
 
     caught = error.__traceback__
@@ -323,7 +333,9 @@ def _interrupted_refusal_read(error: Exception, httplib2: Any, conn: Any) -> boo
         if frame.f_code is _RESPONSE_READ and frame.f_locals.get("self") is not response:
             return False
         trace = trace.tb_next
-    return True
+    # A current refusal still stops on a reused error. Never grant a new
+    # recovery read on the strength of an exception with an older traceback.
+    return allow_prior or trace is None
 
 
 @contextmanager
@@ -380,6 +392,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
 
             _receiving: HTTPResponse | None = None
             _refusal_response: weakref.ReferenceType[HTTPResponse] | None = None
+            _success_response: weakref.ReferenceType[HTTPResponse] | None = None
             _chunk_response: weakref.ReferenceType[HTTPResponse] | None = None
 
             def response_class(self, *args: Any, **kwargs: Any) -> HTTPResponse:
@@ -410,6 +423,12 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     self.body_status = response.status if type(response) is HTTPResponse else None
                     if type(response) is HTTPResponse and response.status in _REFUSAL_STATUSES:
                         self._refusal_response = weakref.ref(response)
+                    if (
+                        self.body_status is not None
+                        and 200 <= self.body_status < 300
+                        and self.body_status != 204
+                    ):
+                        self._success_response = weakref.ref(response)
                     if type(response) is HTTPResponse and response.chunked:
                         self._chunk_response = weakref.ref(response)
                     return response
@@ -468,15 +487,18 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                             and _raised_during_body_processing(exc, httplib2)
                         )
                         raise
-                    if (
-                        not isinstance(exc, (HTTPException, httplib2.FailedToDecompressContent))
-                        or not 200 <= conn.body_status < 300
-                        or conn.body_status == 204
-                    ):
+                    if not 200 <= conn.body_status < 300 or conn.body_status == 204:
                         raise
-                    if _raised_during_body_processing(exc, httplib2):
+                    if type(exc) is OSError or type(exc) is ssl.SSLEOFError:
+                        if not _interrupted_response_read(
+                            exc, httplib2, conn, conn._success_response, allow_prior=False
+                        ):
+                            raise
+                    elif not isinstance(exc, (HTTPException, httplib2.FailedToDecompressContent)):
+                        raise
+                    elif _raised_during_body_processing(exc, httplib2):
                         raise lost from None
-                    if not _raised_by_chunk_parser(exc, httplib2, conn):
+                    elif not _raised_by_chunk_parser(exc, httplib2, conn):
                         raise
                     marker = lost
                 else:
@@ -500,6 +522,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                 finally:
                     if type(conn) is Connection:
                         conn._refusal_response = None
+                        conn._success_response = None
                         conn._chunk_response = None
                 # Leave the read exception behind before raising the per-request marker.
                 raise marker
