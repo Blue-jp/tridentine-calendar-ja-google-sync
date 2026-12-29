@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dis
 import hmac
+import json
 import weakref
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date as Date
 from functools import partial
 from http.client import (
@@ -88,6 +90,85 @@ class TestCalendarWriteClient(Protocol):
         etag: str,
     ) -> Mapping[str, object]:
         """Execute one Test-only events.patch mutation with exact If-Match."""
+
+
+_REFUSAL_STATUSES = (401, 403, 412, 429)
+_DISPATCH: ContextVar[object | None] = ContextVar("test_write_dispatch", default=None)
+
+
+@contextmanager
+def _mutation_dispatch() -> Iterator[object]:
+    """Bind a refusal to one runner dispatch without retaining the request."""
+    key = object()
+    token = _DISPATCH.set(key)
+    try:
+        yield key
+    finally:
+        _DISPATCH.reset(token)
+
+
+class _MutationRefusal(SafeGoogleError):
+    """A complete 403 or 429. A retry hint does not permit reconciliation."""
+
+    def __init__(self, operation: str, status: int, reason: str, key: object | None) -> None:
+        super().__init__(
+            status=status,
+            reason=reason,
+            retryable=reason == "rate_limited",
+            attempt=1,
+            operation=operation,
+        )
+        self.dispatch_key = key
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous error document")
+    return fields
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("Invalid JSON number")
+
+
+def _forbidden_reason(content: bytes) -> str:
+    """Only consistent, structured Calendar error reasons can refine a 403."""
+    if type(content) is not bytes or len(content) > 64 * 1024:
+        return "forbidden"
+    try:
+        document = json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=_unique_fields,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError):
+        return "forbidden"
+    error = document.get("error") if isinstance(document, dict) else None
+    if not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != 403:
+        return "forbidden"
+    # Do not choose between competing SDK detail sources or trust free text.
+    entries = error.get("errors")
+    if "detail" in error or "details" in error or not isinstance(entries, list):
+        return "forbidden"
+    reasons = set()
+    for entry in entries:
+        reason = entry.get("reason") if isinstance(entry, dict) else None
+        if not isinstance(reason, str) or not reason:
+            return "forbidden"
+        if reason in ("rateLimitExceeded", "userRateLimitExceeded"):
+            reasons.add("rate_limited")
+        elif reason == "quotaExceeded":
+            reasons.add("quota_exceeded")
+        elif reason in (
+            "forbidden",
+            "forbiddenForNonOrganizer",
+            "conditionNotMet",
+            "backendError",
+            "internalError",
+        ):
+            return "forbidden"
+    return reasons.pop() if len(reasons) == 1 else "forbidden"
 
 
 class _UnusableMutationResponse(SafeGoogleError):
@@ -204,13 +285,13 @@ def _raised_by_chunk_parser(error: Exception, httplib2: Any, conn: Any) -> bool:
     )
 
 
-def _interrupted_refusal_read(error: OSError, httplib2: Any, conn: Any) -> bool:
-    """Check the live read of this connection's incomplete 401 or 412."""
+def _interrupted_refusal_read(error: Exception, httplib2: Any, conn: Any) -> bool:
+    """Check the live read of this connection's incomplete refusal."""
     ref = conn._refusal_response
     response = ref() if ref is not None else None
     if (
         type(response) is not HTTPResponse
-        or conn.body_status not in (401, 412)
+        or conn.body_status not in _REFUSAL_STATUSES
         or response.status != conn.body_status
     ):
         return False
@@ -251,8 +332,11 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     started = False
     claimed = False
     rejection: int | None = None
+    refusal_reason = "forbidden"
     operation = "events.import" if method == "POST" else "events.patch"
     owned = None
+    incomplete_refusal = False
+    interrupted = False
     try:
         import google_auth_httplib2  # type: ignore[import-untyped]
         import httplib2  # type: ignore[import-untyped]
@@ -305,12 +389,13 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                 return response
 
             def getresponse(self) -> Any:
+                nonlocal incomplete_refusal
                 try:
                     response = super().getresponse()
                 except (OSError, HTTPException) as exc:
                     # CPython can set the status before version and header checks.
                     status = self._receiving.status if self._receiving is not None else None
-                    if status in (401, 412):
+                    if status in _REFUSAL_STATUSES:
                         marker = no_recovery
                     elif not isinstance(status, int) or 200 <= status < 300:
                         marker = lost
@@ -323,12 +408,22 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         marker = no_recovery
                 else:
                     self.body_status = response.status if type(response) is HTTPResponse else None
-                    if type(response) is HTTPResponse and response.status in (401, 412):
+                    if type(response) is HTTPResponse and response.status in _REFUSAL_STATUSES:
                         self._refusal_response = weakref.ref(response)
                     if type(response) is HTTPResponse and response.chunked:
                         self._chunk_response = weakref.ref(response)
                     return response
                 finally:
+                    # A status can be available even when header parsing never returns.
+                    if (
+                        self.body_status is None
+                        and self._receiving is not None
+                        and self._receiving.status in _REFUSAL_STATUSES
+                        and claimed
+                        and started
+                        and method in ("POST", "PATCH")
+                    ):
+                        incomplete_refusal = True
                     self._receiving = None
                 # Leave the handler first so neither marker retains the parser exception.
                 raise marker
@@ -337,7 +432,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
             def _conn_request(
                 self, conn: Any, request_uri: str, verb: str, body: Any, headers: Any
             ) -> tuple[Any, bytes]:
-                nonlocal rejection
+                nonlocal rejection, refusal_reason, incomplete_refusal
                 try:
                     response, content = super()._conn_request(
                         conn, request_uri, verb, body, headers
@@ -354,16 +449,29 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         and _interrupted_refusal_read(exc, httplib2, conn)
                     ):
                         raise
+                    incomplete_refusal = True
                     marker = no_recovery
-                except (HTTPException, httplib2.FailedToDecompressContent) as exc:
+                except Exception as exc:
                     if not (
                         type(conn) is Connection
                         and claimed
                         and started
                         and verb == method
+                        and verb in ("POST", "PATCH")
                         and conn.body_status is not None
-                        and 200 <= conn.body_status < 300
-                        and conn.body_status != 204
+                    ):
+                        raise
+                    if conn.body_status in _REFUSAL_STATUSES:
+                        # Preserve the original classification if cleanup also fails.
+                        incomplete_refusal = _interrupted_refusal_read(exc, httplib2, conn) or (
+                            type(exc) is httplib2.FailedToDecompressContent
+                            and _raised_during_body_processing(exc, httplib2)
+                        )
+                        raise
+                    if (
+                        not isinstance(exc, (HTTPException, httplib2.FailedToDecompressContent))
+                        or not 200 <= conn.body_status < 300
+                        or conn.body_status == 204
                     ):
                         raise
                     if _raised_during_body_processing(exc, httplib2):
@@ -379,9 +487,15 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         and claimed
                         and started
                         and verb == method
-                        and response.status in (401, 412)
+                        and verb in ("POST", "PATCH")
+                        and conn.body_status == response.status
+                        and response.status in _REFUSAL_STATUSES
                     ):
                         rejection = response.status
+                        if rejection == 403:
+                            refusal_reason = _forbidden_reason(content)
+                        elif rejection == 429:
+                            refusal_reason = "rate_limited"
                     return response, content
                 finally:
                     if type(conn) is Connection:
@@ -411,7 +525,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         authorized.request = partial(authorized.request, connection_type=Connection)
         try:
             yield authorized
-        except _MutationDeliveryUnknown as exc:
+        except (_MutationDeliveryUnknown, _MutationRefusal) as exc:
             # A marker re-raised by a callback belongs to a different execution.
             raise safe_google_error_from_exception(exc, attempt=1, operation=operation) from None
         except _InterruptedSend as exc:
@@ -429,7 +543,12 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
             ) from None
         if rejection is None:
             # An exception replayed by a callback cannot establish a wire refusal.
-            safe = safe_google_error_from_exception(exc, attempt=1, operation=operation)
+            try:
+                safe = safe_google_error_from_exception(exc, attempt=1, operation=operation)
+            except BaseException as failure:
+                # An interrupt here bypasses the sibling handler below.
+                interrupted = not isinstance(failure, Exception)
+                raise
             if safe.status not in (401, 412) and not (
                 safe.status is None and safe.reason in ("unauthorized", "etag_conflict")
             ):
@@ -437,13 +556,24 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
             raise SafeGoogleError(
                 status=None, reason="unknown", retryable=False, attempt=1, operation=operation
             ) from None
+    except BaseException:
+        # Ordinary exceptions were handled above. Propagate this interrupt unchanged.
+        interrupted = True
+        raise
     finally:
         if owned is not None:
-            # A close error cannot change the provider outcome or mask an interrupt.
-            with suppress(OSError):
+            # Outside refusals and interrupts, only OSError is suppressed as before.
+            try:
                 owned.close()
+            except OSError:
+                pass
+            except Exception:
+                if rejection is None and not incomplete_refusal and not interrupted:
+                    raise
 
     # A callback can turn an SDK error into an apparent normal return.
+    if rejection in (403, 429):
+        raise _MutationRefusal(operation, rejection, refusal_reason, _DISPATCH.get())
     if rejection is not None:
         raise SafeGoogleError(
             status=rejection,
@@ -541,6 +671,9 @@ def _send_mutation(request: Any, method: str) -> Mapping[str, object]:
         failure = TestWriteClientError(exc.code, exc.public_message)
     except _MutationDeliveryUnknown:
         failure = _MutationDeliveryUnknown(operation)
+    except _MutationRefusal as exc:
+        assert exc.status is not None
+        failure = _MutationRefusal(operation, exc.status, exc.reason, exc.dispatch_key)
     except Exception as exc:
         failure = safe_google_error_from_exception(exc, attempt=1, operation=operation)
     else:
