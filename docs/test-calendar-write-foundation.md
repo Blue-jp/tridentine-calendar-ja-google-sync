@@ -144,20 +144,38 @@ transport. A mutation never triggers a refresh and resend after HTTP 401.
 
 ### Confirmed mutation refusals
 
-For the current import or patch, the adapter records a 401 or 412 only after
-the dedicated connection has sent the request and httplib2 has finished reading
-the response body and any required decompression. The HTTP status takes
-precedence over the error message, body code, reason and SDK details, even if
-authentication challenge parsing or SDK error construction fails.
+For the current import or patch, the adapter records a refusal after the
+dedicated connection sends the request and httplib2 finishes reading the
+response body and any required decompression. It uses the observed status
+before authentication challenge parsing, SDK callbacks or error construction.
 
 - HTTP 401 ends in `FAILED` with `unauthorized`.
 - HTTP 412 ends in `ETAG_CONFLICT` with `etag_conflict`.
+- HTTP 403 ends in `FAILED` with `forbidden`, `rate_limited` or `quota_exceeded`.
+- HTTP 429 ends in `FAILED` with `rate_limited`, including when `Retry-After`
+  is present. The runner does not wait or resend the mutation.
 
-Both record `MUTATION/FAILED` in v1 with one attempt, zero retries and both
-verification and recovery flags false. Neither triggers a verification GET
-or a recovery lookup. Another writer could have produced the desired state
-even though this request was rejected. Refresh responses, read responses,
-callbacks and earlier requests cannot supply the refusal status.
+Only a 403 uses the body to refine its diagnostic. The adapter accepts a
+UTF-8 JSON object of at most 64 KiB with integer `error.code` 403 and a list
+of structured `error.errors[].reason` values. `rateLimitExceeded` and
+`userRateLimitExceeded` indicate `rate_limited`. `quotaExceeded` indicates
+`quota_exceeded`. Unknown names do not override a consistent known reason.
+Conflicting known reasons, missing or malformed fields, a conflicting code,
+duplicate keys, alternate `detail` or `details` fields, or an unreadable or
+oversized JSON document leave the default `forbidden`. Free text cannot
+change the diagnostic. A 403 or 429 cannot become an ETag conflict or a
+recoverable backend error through its body.
+
+A retry hint describes whether a future attempt might be useful. It does
+not establish that this mutation's outcome is uncertain or authorize a
+recovery lookup. For example, `rate_limited` stays retryable, but a refusal
+from this dispatch stops the runner. Shared reads keep their retry policy.
+All four refusals record `MUTATION/FAILED` in v1 with one attempt, zero
+retries and both verification and recovery flags false. There is no
+verification GET or recovery lookup. Another writer could have produced a
+matching event. A stop does not prove the remote state was unchanged.
+Refresh responses, read responses, callbacks and earlier requests cannot
+supply refusal evidence for this dispatch.
 
 ### Read accounting and uncertain outcomes
 
@@ -200,15 +218,15 @@ In CPython 3.12, `HTTPResponse.begin()` skips `100 Continue` and sets the
 final numeric status before validating the HTTP version and reading headers.
 A failure before the final status still permits recovery.
 
-If that response already holds 401 or 412 when either exception family
+If that response already holds 401, 403, 412 or 429 when either exception family
 interrupts `getresponse()`, the run stops at `MUTATION/FAILED` with
 `unknown` and no recovery read. This includes an unsupported HTTP version.
 A matching read could reflect another writer's change. The stop neither
 confirms a refusal nor proves the mutation had no effect. Exception attributes
 and earlier responses cannot supply the status.
 
-For any other non-2xx status already parsed, including redirects, 403, 429
-and 500, only the previously handled `BadStatusLine`, `ResponseNotReady`,
+For other non-2xx statuses already parsed, including redirects and 500,
+only the previously handled `BadStatusLine`, `ResponseNotReady`,
 `ConnectionError` and `TimeoutError` families permit a recovery read.
 Other `OSError` and `HTTPException` failures at this point still stop as
 `unknown` / `FAILED` without a read. This keeps the broader handling of
@@ -218,13 +236,13 @@ These rules apply only while `getresponse()` is running. They do not define
 a general policy for whether an HTTP error proves the mutation failed.
 
 After `getresponse()` returns, httplib2 0.32.0 reads and decompresses the body
-outside this handler. For 401 and 412, `IncompleteRead` and
-`FailedToDecompressContent` at this stage still stop as `unknown` / `FAILED`
-without a recovery read. Only a complete 401 or 412 receives the confirmed
-refusal classification described above.
+outside this handler. For 401, 403, 412 and 429, `IncompleteRead` and
+`FailedToDecompressContent` at this stage stop as `unknown` / `FAILED`
+without a recovery read. An incomplete HTTP response differs from a
+complete response whose JSON cannot refine the diagnostic.
 
 The same stop applies when a `ConnectionError` or `TimeoutError` (including
-subclasses) interrupts `HTTPResponse.read()` on this mutation's 401 or 412.
+subclasses) interrupts `HTTPResponse.read()` on this mutation's 401, 403, 412 or 429.
 This includes closing the body stream inside `read()`, even if the response
 has already cleared `fp`. Closing the dedicated transport after a confirmed
 refusal leaves that refusal intact. The runner performs neither a recovery
@@ -267,7 +285,7 @@ the line and count limits and the SDK's response handling order.
 
 Other body failures, read-back failures after acknowledgement and retries for shared
 reads or authentication keep their existing handling. The same applies to
-other transport errors, complete HTTP responses (including 403, 429 and 500)
+other transport errors, complete 5xx responses (including 500, 502, 503 and 504)
 and decode exceptions without the required evidence. A string-keyed import
 response without a usable event ID follows the v2 stop below.
 

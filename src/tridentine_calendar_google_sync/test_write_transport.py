@@ -29,6 +29,8 @@ from tridentine_calendar_google_sync.google_sanitize import sanitize_fetched_pag
 from tridentine_calendar_google_sync.google_test_write_client import (
     TestCalendarWriteClient,
     TestWriteClientError,
+    _mutation_dispatch,
+    _MutationRefusal,
     _UnusableMutationResponse,
 )
 from tridentine_calendar_google_sync.models import (
@@ -1109,8 +1111,14 @@ def run_test_calendar_write(
     desired = run_spec.operation.desired_state
     mutation_error: SafeGoogleError | None = None
     response: Mapping[str, object] | None = None
+    refused = False
     try:
-        response = dispatch()
+        with _mutation_dispatch() as dispatch_key:
+            response = dispatch()
+    except _MutationRefusal as exc:
+        # Only a refusal from this dispatch overrides the generic retry hint.
+        refused = exc.dispatch_key is dispatch_key
+        mutation_error = exc
     except _UnusableMutationResponse as exc:
         # Normalization would discard the evidence from this mutation's response.
         mutation_error = exc
@@ -1136,9 +1144,13 @@ def run_test_calendar_write(
     counters.api_calls += 1
     counters.mutation_attempts += 1
     if mutation_error is not None:
-        if mutation_error.reason == "etag_conflict" or (
-            not mutation_error.retryable
-            and not isinstance(mutation_error, _UnusableMutationResponse)
+        if (
+            refused
+            or mutation_error.reason == "etag_conflict"
+            or (
+                not mutation_error.retryable
+                and not isinstance(mutation_error, _UnusableMutationResponse)
+            )
         ):
             return _failed_result(
                 run_spec,

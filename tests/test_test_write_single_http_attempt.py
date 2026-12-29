@@ -1113,8 +1113,13 @@ def test_getresponse_partial_redirect_or_error(tmp_path, monkeypatch, update, st
 @pytest.mark.parametrize("kind", ["reset", "timeout"])
 @pytest.mark.parametrize("outcome", ["unchanged", "other"])
 def test_getresponse_existing_recovery(tmp_path, monkeypatch, update, status, kind, outcome):
-    # Preserve the existing read on connection loss. It cannot identify the writer.
-    wire, _, result = _run_partial_status(tmp_path, monkeypatch, update, status, kind, outcome)
+    wire, service, result = _run_partial_status(
+        tmp_path, monkeypatch, update, status, kind, outcome
+    )
+    if status in (403, 429):
+        _assert_partial_stop(tmp_path, wire, result, service)
+        return
+    # Preserve the existing read on other connection losses.
     assert wire.final_get == 1
     recovered = outcome == "other"
     _check_reconciliation(
@@ -2061,9 +2066,10 @@ def test_success_read_connection_error(tmp_path, monkeypatch, operation, status,
     _evidence(tmp_path, result)
 
 
+@pytest.mark.parametrize("status", [401, 403, 429])
 @pytest.mark.parametrize("kind", ["status", "different-reader", "nested-reader"])
-def test_refusal_read_wrong_origin(tmp_path, monkeypatch, kind):
-    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", 401)
+def test_refusal_read_wrong_origin(tmp_path, monkeypatch, kind, status):
+    wire, _ = _body_exchange(tmp_path, monkeypatch, "bootstrap", status)
     refs = _track_chunk_response(wire)
     observed = []
 
@@ -2082,13 +2088,13 @@ def test_refusal_read_wrong_origin(tmp_path, monkeypatch, kind):
         def read(self, *args):
             if kind == "nested-reader":
                 return foreign.read()
-            assert wire.mutation_sockets[0].connection.body_status == refs[0]().status == 401
+            assert wire.mutation_sockets[0].connection.body_status == refs[0]().status == status
             refs[0]().status = 412
             observed.append("status")
             raise TimeoutError(_PRIVATE)
 
     wire.response_stream = Stream
-    with HTTPResponse(SimpleNamespace(makefile=lambda *args: Other(_reply(401)))) as foreign:
+    with HTTPResponse(SimpleNamespace(makefile=lambda *args: Other(_reply(status)))) as foreign:
         foreign.begin()
         result = wire.execute()
     wire.check(result)
@@ -2202,10 +2208,611 @@ def test_other_status_classification_unchanged(
     result = wire.execute()
     wire.check(result)
     assert wire.classified[0][:3] == (status, expected, retryable)
-    assert wire.final_get == int(retryable)
-    assert result.success is result.recovered_after_uncertain is retryable
-    assert result.safe_findings == (() if retryable else (expected,))
+    # Only the server failure in this table permits reconciliation.
+    recover = status == 500
+    assert wire.final_get == int(recover)
+    assert result.success is result.recovered_after_uncertain is recover
+    assert result.safe_findings == (() if recover else (expected,))
     _evidence(tmp_path, result)
+
+
+def _error_exchange(tmp_path, monkeypatch, operation, status, payload, outcome="other"):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status, outcome)
+
+    def reply():
+        service.mutate()
+        return payload
+
+    wire.mutate = reply
+    return wire, service
+
+
+def _assert_http_stop(tmp_path, wire, result, status, reason):
+    wire.check(result)
+    patch = wire.method == "PATCH"
+    operation = "events.patch" if patch else "events.import"
+    assert wire.final_get == 0
+    assert wire.order == (["list", "get", "patch"] if patch else ["list", "import"])
+    assert wire.reads == 1 + int(patch)
+    assert wire.classified == [(status, reason, reason == "rate_limited", 1, operation)]
+    _assert_detached(wire.last_error)
+    assert result.api_call_count == 2 + int(patch)
+    assert result.state.value == result.journal.state.value == "failed"
+    assert result.schema_version == "1.0" and result.safe_findings == (reason,)
+    assert result.stopped and not result.success
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in result.journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "failed", reason),
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize(
+    ("status", "reason", "expected"),
+    [
+        (403, "forbidden", "forbidden"),
+        (403, "rateLimitExceeded", "rate_limited"),
+        (403, "userRateLimitExceeded", "rate_limited"),
+        (403, "quotaExceeded", "quota_exceeded"),
+        (429, "rateLimitExceeded", "rate_limited"),
+        (500, "backendError", "backend_error"),
+    ],
+)
+def test_mutation_error_competing_writer(
+    tmp_path, monkeypatch, operation, status, reason, expected
+):
+    payload = _google_error(status, reason)
+    wire, service = _error_exchange(tmp_path, monkeypatch, operation, status, payload)
+    result = wire.execute()
+    assert wire.sdk_errors == ["HttpError"]
+    assert service.applied == 0 and service.events == [{**wire.desired, "etag": "other-version"}]
+    if status == 500:
+        wire.check(result)
+        assert wire.classified[0][:3] == (500, expected, True)
+        assert wire.final_get == 1 and result.success and result.recovered_after_uncertain
+        assert wire.order[-1] == ("get" if operation == "update" else "uid")
+        assert result.read_back_verified and result.api_call_count == 3 + int(operation == "update")
+        _assert_detached(wire.last_error)
+        _evidence(tmp_path, result)
+    else:
+        _assert_http_stop(tmp_path, wire, result, status, expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "case", "expected"),
+    [
+        (403, "missing", "forbidden"),
+        (403, "unknown", "forbidden"),
+        (403, "unknown-first", "rate_limited"),
+        (403, "unknown-last", "rate_limited"),
+        (403, "agree", "rate_limited"),
+        (403, "rate-first", "forbidden"),
+        (403, "quota-first", "forbidden"),
+        (403, "forbidden", "forbidden"),
+        (403, "conditionNotMet", "forbidden"),
+        (403, "backendError", "forbidden"),
+        (403, "message", "forbidden"),
+        (403, "details", "forbidden"),
+        (403, "wrong-code", "forbidden"),
+        (403, "empty", "forbidden"),
+        (403, "bad-json", "forbidden"),
+        (403, "bad-type", "forbidden"),
+        (403, "oversize", "forbidden"),
+        (403, "deep", "forbidden"),
+        (403, "non-json-number", "forbidden"),
+        (403, "at-limit", "rate_limited"),
+        (403, "duplicate-key", "forbidden"),
+        (429, "missing", "rate_limited"),
+        (429, "wrong-code", "rate_limited"),
+        (429, "conditionNotMet", "rate_limited"),
+        (429, "backendError", "rate_limited"),
+        (429, "quota-first", "rate_limited"),
+        (429, "bad-json", "rate_limited"),
+        (429, "retry-after", "rate_limited"),
+    ],
+)
+def test_mutation_error_diagnostics(tmp_path, monkeypatch, status, case, expected):
+    rate = "rateLimitExceeded"
+    reasons = {
+        "unknown": ["future"],
+        "unknown-first": ["future", rate],
+        "unknown-last": [rate, "future"],
+        "agree": [rate, "userRateLimitExceeded"],
+        "rate-first": [rate, "quotaExceeded"],
+        "quota-first": ["quotaExceeded", rate],
+        "forbidden": [rate, "forbidden"],
+        "backendError": [rate, "backendError"],
+        "conditionNotMet": ["conditionNotMet"],
+        "message": ["forbidden"],
+        "bad-type": [rate, [rate]],
+    }.get(case, [rate])
+    error = {
+        "code": 500 if case == "wrong-code" else status,
+        "message": rate if case == "message" else _PRIVATE,
+        "errors": [{"reason": reason} for reason in reasons],
+    }
+    if case == "missing":
+        del error["errors"]
+    if case == "details":
+        error["details"] = [{"reason": "quotaExceeded"}]
+    data = json.dumps({"error": error}).encode()
+    if case in {"at-limit", "oversize"}:
+        data += b" " * (65536 + int(case == "oversize") - len(data))
+    elif case == "non-json-number":
+        data = data.replace(b'"code":', b'"other": NaN, "code":')
+    elif case == "deep":
+        data = b"[" * 2000 + b"0" + b"]" * 2000
+    elif case == "duplicate-key":
+        data = data.replace(b'"code":', b'"code": 500, "code":')
+    elif case in {"empty", "bad-json"}:
+        data = b"" if case == "empty" else b"{"
+    header = "Retry-After: 120\r\n" if case == "retry-after" else ""
+    payload = _reply(status, headers=header, data=data)
+    wire, _ = _error_exchange(tmp_path, monkeypatch, "bootstrap", status, payload)
+
+    def no_wait(_seconds):
+        pytest.fail("a refusal must not schedule a retry")
+
+    monkeypatch.setattr("time.sleep", no_wait)
+    result = run_test_calendar_write(
+        wire.spec, wire.target, wire.client, wire.challenge, **wire.bindings, sleep=no_wait
+    )
+    _assert_http_stop(tmp_path, wire, result, status, expected)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("stage", ["callback", "change-status", "constructor", "close"])
+def test_mutation_error_sdk_boundary(tmp_path, monkeypatch, status, stage):
+    import httplib2
+
+    payload = _google_error(status, "rateLimitExceeded")
+    wire, _ = _error_exchange(tmp_path, monkeypatch, "update", status, payload)
+    refs = _track_chunk_response(wire)
+    seen = []
+
+    def fail(*args, **kwargs):
+        seen.append(stage)
+        raise TimeoutError(_PRIVATE)
+
+    if stage == "constructor":
+        monkeypatch.setattr("googleapiclient.http.HttpError", fail)
+    elif stage == "close":
+        close = httplib2.Http.close
+
+        def fail_close(http):
+            close(http)
+            seen.append(stage)
+            raise RuntimeError(_PRIVATE)
+
+        monkeypatch.setattr(httplib2.Http, "close", fail_close)
+    else:
+
+        def callback(response):
+            if stage == "callback":
+                fail()
+            seen.append(stage)
+            response.status = 200
+
+        wire.callback = callback
+    result = wire.execute()
+    assert seen == [stage]
+    _assert_http_stop(tmp_path, wire, result, status, "rate_limited")
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_mutation_error_interrupt(tmp_path, monkeypatch, status, interrupt):
+    import httplib2
+
+    payload = _google_error(status, "rateLimitExceeded")
+    wire, _ = _error_exchange(tmp_path, monkeypatch, "bootstrap", status, payload)
+    refs = _track_chunk_response(wire)
+    close = httplib2.Http.close
+
+    def fail_close(http):
+        close(http)
+        raise RuntimeError(_PRIVATE)
+
+    def abort(response):
+        raise interrupt()
+
+    monkeypatch.setattr(httplib2.Http, "close", fail_close)
+    wire.callback = abort
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert wire.completed == wire.started == 1 and wire.final_get == 0
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("stage", ["replay", "forged"])
+def test_mutation_error_requires_current_evidence(tmp_path, monkeypatch, stage):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    send = wire.mutate
+    wire.mutate = lambda: _google_error(429, "rateLimitExceeded")
+    first = wire.execute()
+    wire.check(first)
+    prior = wire.last_error
+    assert not first.success and wire.final_get == 0
+    wire.started = wire.completed = wire.reads = 0
+    wire.mutate = send
+
+    def callback(response):
+        assert response.status == 200
+        if stage == "replay":
+            raise prior from ValueError(_PRIVATE)
+        raise SafeGoogleError(
+            status=429, reason="rate_limited", retryable=True, attempt=1, operation="events.import"
+        )
+
+    wire.callback = callback
+    result = wire.execute()
+    assert type(wire.last_error) is SafeGoogleError and wire.last_error is not prior
+    assert wire.started == wire.completed == 1 and wire.counts["http_request"] == 2
+    assert result.mutation_retry_count == 0 and wire.final_get == 1
+    assert result.success and result.recovered_after_uncertain
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "finding"),
+    [
+        (500, "applied", None),
+        (502, "applied", None),
+        (503, "applied", None),
+        (504, "applied", None),
+        (500, "unchanged", "write_outcome_uncertain"),
+        (502, "different", "write_outcome_uncertain"),
+        (503, "others-only", "duplicate_identity"),
+    ],
+)
+def test_mutation_error_server_outcome(tmp_path, monkeypatch, status, outcome, finding):
+    operation = "update" if status in (502, 504) else "bootstrap"
+    wire, service = _error_exchange(
+        tmp_path,
+        monkeypatch,
+        operation,
+        status,
+        _reply(status),
+        "other" if outcome == "different" else outcome,
+    )
+    if outcome == "different":
+        reply = wire.mutate
+
+        def different_write():
+            data = reply()
+            service.events[0]["summary"] = "different"
+            return data
+
+        wire.mutate = different_write
+    result = wire.execute()
+    wire.check(result)
+    assert service.applied == int(outcome == "applied")
+    assert wire.final_get == 1 and wire.classified[0][2] is True
+    assert result.success is result.recovered_after_uncertain is (finding is None)
+    assert result.safe_findings == (() if finding is None else (finding,))
+    if finding:
+        assert result.state.value == "uncertain" and result.stopped
+    _assert_detached(wire.last_error)
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize(
+    ("framing", "stage", "failure"),
+    [
+        ("length", "body", ConnectionResetError),
+        ("eof", "body", TimeoutError),
+        ("chunked", "body", RemoteDisconnected),
+        ("chunked", "trailer", ConnectionResetError),
+        ("length", "close", TimeoutError),
+    ],
+)
+def test_mutation_error_interrupted(tmp_path, monkeypatch, status, framing, stage, failure):
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", status, framing=framing)
+    refs, seen = _interrupt_body(wire, status, failure, stage)
+    result = wire.execute()
+    assert seen == [stage] and wire.sdk_errors == ["_InterruptedSend"]
+    _assert_partial_stop(tmp_path, wire, result, service)
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("kind", ["cut", "gzip"])
+def test_mutation_error_unfinished_body(tmp_path, monkeypatch, status, kind):
+    wire, service = _error_exchange(
+        tmp_path, monkeypatch, "update", status, _broken_body(status, kind)
+    )
+    result = wire.execute()
+    assert wire.sdk_errors == ["IncompleteRead" if kind == "cut" else "FailedToDecompressContent"]
+    _assert_partial_stop(tmp_path, wire, result, service)
+
+
+@pytest.mark.parametrize("outcome", ["unchanged", "others-only"])
+def test_mutation_error_no_uid_search(tmp_path, monkeypatch, outcome):
+    content = gzip.compress(
+        json.dumps(
+            {"error": {"code": 403, "errors": [{"reason": "userRateLimitExceeded"}]}}
+        ).encode()
+    )
+    payload = _reply(403, headers="Connection: close\r\nContent-Encoding: gzip\r\n", data=content)
+    wire, service = _error_exchange(tmp_path, monkeypatch, "bootstrap", 403, payload, outcome)
+    result = wire.execute()
+    assert service.applied == 0 and len(service.events) == (0 if outcome == "unchanged" else 2)
+    _assert_http_stop(tmp_path, wire, result, 403, "rate_limited")
+
+
+def test_mutation_error_runner_replay(tmp_path, monkeypatch):
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    send = wire.mutate
+    wire.mutate = lambda: _google_error(429, "rateLimitExceeded")
+    first = wire.execute()
+    wire.check(first)
+    prior = wire.last_error
+    assert not first.success and prior.retryable and type(prior) is not SafeGoogleError
+    _assert_detached(prior)
+    wire.started = wire.completed = wire.reads = 0
+    wire.mutate = send
+    dispatch = GoogleTestCalendarWriteClient.import_event
+
+    def replay(client, **kwargs):
+        dispatch(client, **kwargs)
+        raise prior
+
+    monkeypatch.setattr(GoogleTestCalendarWriteClient, "import_event", replay)
+    result = wire.execute()
+    assert wire.started == wire.completed == 1 and wire.counts["http_request"] == 2
+    assert wire.final_get == 1 and result.mutation_retry_count == 0
+    assert result.success and result.recovered_after_uncertain
+    _evidence(tmp_path, result)
+
+
+def test_mutation_error_unrelated_close(tmp_path, monkeypatch):
+    import httplib2
+
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    close = httplib2.Http.close
+
+    def fail_close(http):
+        close(http)
+        raise RuntimeError(_PRIVATE)
+
+    monkeypatch.setattr(httplib2.Http, "close", fail_close)
+    # An unrelated exception in the caller does not make a normal 200 a refusal.
+    try:
+        raise LookupError("caller")
+    except LookupError:
+        result = wire.execute()
+    wire.check(result)
+    assert not result.success and result.safe_findings == ("unknown",)
+    assert wire.final_get == 0
+    _evidence(tmp_path, result)
+
+
+def _fail_owned_close(monkeypatch, failure):
+    import httplib2
+
+    calls = []
+    close = httplib2.Http.close
+
+    def fail_close(http):
+        close(http)
+        if type(http).__name__ == "MutationHttp":
+            calls.append(type(http).__name__)
+            raise failure(_PRIVATE)
+
+    monkeypatch.setattr(httplib2.Http, "close", fail_close)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "sdk_error"),
+    [
+        (200, "ok", None),
+        (500, "server", "HttpError"),
+        (503, "server", "HttpError"),
+        (200, "timeout", "TimeoutError"),
+        (200, "reset", "ConnectionResetError"),
+        (200, "cut", "_InterruptedSend"),
+    ],
+)
+@pytest.mark.parametrize("failure", [OSError, RuntimeError])
+def test_owned_close_without_refusal(tmp_path, monkeypatch, status, kind, sdk_error, failure):
+    calls = _fail_owned_close(monkeypatch, failure)
+    applied = kind in ("ok", "cut")
+    wire, service = _body_exchange(
+        tmp_path, monkeypatch, "bootstrap", status, "applied" if applied else "other"
+    )
+    if kind == "ok":
+        wire.read = service.preflight
+
+    def reply():
+        service.mutate()
+        if kind == "server":
+            return _google_error(500, "backendError") if status == 500 else _reply(503)
+        if kind == "cut":
+            return _broken_body(200, "cut")
+        return _reply(200, value=wire.desired)
+
+    wire.mutate = reply
+    if kind in ("timeout", "reset"):
+        fault = TimeoutError if kind == "timeout" else ConnectionResetError
+        _, seen = _interrupt_body(wire, status, fault)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    assert wire.sdk_errors == ([sdk_error] if sdk_error else [])
+    if kind in ("timeout", "reset"):
+        assert seen == ["body"]
+    assert service.applied == int(applied)
+    if not applied:
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+    if failure is RuntimeError:
+        # The close error takes precedence even when a lookup would find a match.
+        assert type(wire.last_error) is SafeGoogleError
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    else:
+        wire.check(result)
+        assert wire.final_get == 1 and result.success and result.read_back_verified
+        assert result.recovered_after_uncertain is (kind != "ok")
+        assert wire.order[-1] == ("get" if kind == "ok" else "uid")
+        if wire.last_error:
+            _assert_detached(wire.last_error)
+        _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("status", [401, 403, 412, 429])
+def test_owned_close_confirmed_refusal(tmp_path, monkeypatch, status):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    payload = _google_error(status, "rateLimitExceeded")
+    wire, service = _error_exchange(tmp_path, monkeypatch, "update", status, payload)
+    refs = _track_chunk_response(wire)
+    if status in (401, 412):
+        _assert_refusal(tmp_path, wire, status)
+    else:
+        _assert_http_stop(tmp_path, wire, wire.execute(), status, "rate_limited")
+    assert service.applied == 0 and calls == ["MutationHttp"]
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (401, "headers"),
+        (412, "reset"),
+        (403, "reset"),
+        (429, "headers"),
+        (403, "cut"),
+        (429, "gzip"),
+        (403, "chunk"),
+        (429, "os"),
+        (403, "value"),
+        (429, "header-value"),
+    ],
+)
+def test_owned_close_incomplete_refusal(tmp_path, monkeypatch, status, kind):
+    # A plain RuntimeError would also map to unknown, hiding loss of the refusal.
+    class RetryableCloseError(RuntimeError):
+        status_code = 503
+
+    calls = _fail_owned_close(monkeypatch, RetryableCloseError)
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", status)
+    if kind == "headers":
+        refs = []
+        observed = _interrupt_response(wire, "reset", status, response_refs=refs)
+    elif kind == "header-value":
+        refs = _track_chunk_response(wire)
+
+        class BrokenHeaders(wire.response_stream):
+            def readline(self, *args):
+                if self.tell():
+                    assert refs[0]().status == status
+                    raise ValueError(_PRIVATE)
+                return super().readline(*args)
+
+        wire.response_stream = BrokenHeaders
+    elif kind in ("reset", "os", "value"):
+        fault = {"reset": ConnectionResetError, "os": OSError, "value": ValueError}[kind]
+        refs, observed = _interrupt_body(wire, status, fault)
+    else:
+        refs = _track_chunk_response(wire)
+        payload = (
+            _chunk_reply(status, b"", "size") if kind == "chunk" else _broken_body(status, kind)
+        )
+
+        def reply():
+            service.mutate()
+            return payload
+
+        wire.mutate = reply
+    result = wire.execute()
+    if kind == "headers":
+        assert observed == [str(status).encode()]
+    elif kind == "header-value":
+        assert wire.sdk_errors == ["ValueError"]
+    elif kind in ("reset", "os", "value"):
+        assert observed == ["body"]
+    assert calls == ["MutationHttp"]
+    _assert_partial_stop(tmp_path, wire, result, service)
+    assert wire.mutation_sockets[0].connection._refusal_response is None
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("stage", ["callback", "classification"])
+def test_owned_close_interrupt_without_refusal(tmp_path, monkeypatch, interrupt, stage):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire = _setup(tmp_path, monkeypatch, False, "normal")
+    refs = _track_chunk_response(wire)
+
+    class CallbackFailure(RuntimeError):
+        @property
+        def resp(self):
+            raise interrupt()
+
+    def abort(response):
+        assert response.status == 200
+        if stage == "classification":
+            raise CallbackFailure(_PRIVATE)
+        raise interrupt()
+
+    wire.callback = abort
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert calls == ["MutationHttp"] and wire.final_get == 0
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("kind", ["pre-status", "other-status", "foreign"])
+def test_owned_close_unprotected_failure(tmp_path, monkeypatch, kind):
+    class OtherCloseError(RuntimeError):
+        status_code = 400
+
+    # A non-refusal can also take the no_recovery path. Keep the close diagnostic.
+    failure = OtherCloseError if kind == "other-status" else RuntimeError
+    calls = _fail_owned_close(monkeypatch, failure)
+    wire, service = _body_exchange(
+        tmp_path, monkeypatch, "bootstrap", 500 if kind == "other-status" else 403
+    )
+    if kind == "pre-status":
+
+        def timeout():
+            service.mutate()
+            raise TimeoutError(_PRIVATE)
+
+        wire.mutate = timeout
+    elif kind == "other-status":
+        observed = _interrupt_response(wire, "headers", 500)
+    else:
+
+        class Other(io.BytesIO):
+            def read(self, *args):
+                raise TimeoutError(_PRIVATE)
+
+        class Stream(io.BytesIO):
+            def read(self, *args):
+                with HTTPResponse(
+                    SimpleNamespace(makefile=lambda *args: Other(_reply(403)))
+                ) as other:
+                    other.begin()
+                    return other.read()
+
+        wire.response_stream = Stream
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    assert service.applied == 0 and service.events == [{**wire.desired, "etag": "other-version"}]
+    if kind == "other-status":
+        assert observed == [b"500", "headers"]
+        _assert_http_stop(tmp_path, wire, result, 400, "bad_request")
+    else:
+        assert wire.sdk_errors == ["TimeoutError" if kind == "foreign" else "_InterruptedSend"]
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
 
 
 @pytest.mark.parametrize("status", [401, 412])
