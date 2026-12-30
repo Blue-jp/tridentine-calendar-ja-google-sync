@@ -300,10 +300,48 @@ applies even after `fp` is cleared.
 This rule does not extend to other `OSError` subclasses. Connection errors
 and timeouts retain their existing handling. It does not apply to setup,
 authentication, shared reads, SDK callbacks, refusals or closing the dedicated
-transport. A separate non-`OSError` failure closing that transport can still
-supersede an unconfirmed write outcome when no refusal or interrupt is
-protected. Recheck response identity, the live read stack and stream cleanup
-when upgrading Python or the HTTP libraries.
+transport.
+
+### Failure while closing the dedicated transport
+
+The adapter attempts to close its own HTTP transport once. A close failure
+alone never authorizes a read or a resend. An ordinary exception from that
+close cannot replace either of these failures while it is propagating:
+
+- A local guard failure established before the first send, even if the
+  connection has already claimed the request. The runner stops in preflight
+  with zero mutation attempts and counts only the preceding reads. Once
+  sending starts, lack of a reply does not establish that nothing was sent.
+- A verified body failure on this request's 2xx response (except 204).
+  This includes the stream interruptions above, incomplete reads, failed
+  decompression and the supported chunk framing errors. The runner performs
+  only the existing read-only reconciliation. A failed lookup or insufficient
+  evidence leaves the result uncertain.
+
+The adapter checks which connection claimed the request and retains the
+original response only through body processing. A read failure must belong
+to that response. For decompression, httplib2 has already converted it to a
+new response object. The check binds the converted response and decoder
+input to the current HTTP call. The adapter distinguishes this request's
+body failure from other losses and checks that the same failure is still
+pending at close. An exception in the caller is not such evidence.
+
+Confirmed and interrupted refusals retain their stop rules. Ordinary close
+failures do not mask interrupts. An interrupt from close itself propagates.
+Transport close continues to ignore `OSError`. Other ordinary close errors
+can still replace a normal return, an SDK decode error or an unusable return
+value. They do not grant new recovery for send or header failures, timeouts,
+connection resets or 5xx responses.
+
+Closing the transport is separate from `fp.close()` inside `read()`. A failure
+partway through transport cleanup can leave a socket or subsequent cleanup
+unfinished even if the connection pool is empty. The adapter does not reuse
+that transport or close it again. Verification uses the shared reader. A
+successful verification proves neither complete cleanup nor which writer
+applied a change. Recheck the request and response identities, reader and
+decoder frames, and cleanup order when upgrading Python or the HTTP libraries.
+
+### Verification after a write
 
 Other body failures, read-back failures after acknowledgement and retries for shared
 reads or authentication keep their existing handling. The same applies to

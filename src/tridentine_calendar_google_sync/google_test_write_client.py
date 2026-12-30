@@ -6,6 +6,7 @@ import dis
 import hmac
 import json
 import ssl
+import sys
 import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -338,6 +339,56 @@ def _interrupted_response_read(
     return allow_prior or trace is None
 
 
+def _current_body_failure(
+    error: Exception, http: Any, conn: Any, method: str, httplib2: Any
+) -> bool:
+    """Apply a stricter origin check only when granting priority over close()."""
+    source = conn._body_source
+    caught = error.__traceback__
+    request = caught.tb_next if caught is not None else None
+    if (
+        type(source) is not HTTPResponse
+        or source.status != conn.body_status
+        or _response_code("read") is not _RESPONSE_READ
+        or "read" in vars(source)
+        or caught is None
+        or request is None
+        or request.tb_frame.f_back is not caught.tb_frame
+        or request.tb_frame.f_code is not getattr(httplib2.Http._conn_request, "__code__", None)
+    ):
+        return False
+    call = request.tb_frame.f_locals
+    if call.get("self") is not http or call.get("conn") is not conn or call.get("method") != method:
+        return False
+    body = request.tb_next
+    if body is None or body.tb_frame.f_back is not request.tb_frame:
+        return False
+    if type(error) is httplib2.FailedToDecompressContent:
+        # httplib2 has replaced the wire response with its Response by this point.
+        # Check the decoder's actual input, not its cleared partial output.
+        response = call.get("response")
+        decoder = body.tb_frame.f_locals
+        return (
+            response is not None
+            and type(response) is httplib2.Response
+            and response.status == source.status
+            and getattr(error, "response", None) is response
+            and decoder.get("response") is response
+            and type(call.get("content")) is bytes
+            and decoder.get("new_content") is call.get("content")
+        )
+    if call.get("response") is not source or body.tb_frame.f_locals.get("self") is not source:
+        return False
+    if type(error) is IncompleteRead:
+        origin = body.tb_next
+        return (
+            origin is not None
+            and origin.tb_frame.f_back is body.tb_frame
+            and origin.tb_frame.f_locals.get("self") is source
+        )
+    return True
+
+
 @contextmanager
 def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     """Own one Calendar transport. The shared read and refresh transport stays intact."""
@@ -349,6 +400,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     owned = None
     incomplete_refusal = False
     interrupted = False
+    pending: TestWriteClientError | _MutationDeliveryUnknown | None = None
     try:
         import google_auth_httplib2  # type: ignore[import-untyped]
         import httplib2  # type: ignore[import-untyped]
@@ -370,16 +422,21 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # The latch belongs to the operation, even if a different connection is
         # constructed. Multiple send() calls can belong to one HTTP request.
         lost = _InterruptedSend()
+        # Only a verified body failure on this dispatch can outrank a close error.
+        body_lost = _InterruptedSend()
         no_recovery = _InterruptedSend()
 
         class Connection(httplib2.HTTPSConnectionWithTimeout):  # type: ignore[misc]
             body_status: int | None = None
+            _claimed_here = False
+            _body_source: HTTPResponse | None = None
 
             def request(self, verb: str, *args: Any, **kwargs: Any) -> None:
                 nonlocal claimed
                 if claimed or verb != method:
                     raise lost
                 claimed = True
+                self._claimed_here = True
                 try:
                     super().request(verb, *args, **kwargs)
                 except (OSError, HTTPException):
@@ -429,6 +486,17 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                         and self.body_status != 204
                     ):
                         self._success_response = weakref.ref(response)
+                        # The decoder sees a new Response, and the original may already
+                        # be detached from the connection. Keep it only until this
+                        # _conn_request exits, including on an interrupt.
+                        if (
+                            self._claimed_here
+                            and started
+                            and response is self._receiving
+                            and _response_code("read") is _RESPONSE_READ
+                            and "read" not in vars(response)
+                        ):
+                            self._body_source = response
                     if type(response) is HTTPResponse and response.chunked:
                         self._chunk_response = weakref.ref(response)
                     return response
@@ -497,10 +565,16 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     elif not isinstance(exc, (HTTPException, httplib2.FailedToDecompressContent)):
                         raise
                     elif _raised_during_body_processing(exc, httplib2):
+                        if _current_body_failure(exc, self, conn, method, httplib2):
+                            raise body_lost from None
                         raise lost from None
                     elif not _raised_by_chunk_parser(exc, httplib2, conn):
                         raise
-                    marker = lost
+                    marker = (
+                        body_lost
+                        if _current_body_failure(exc, self, conn, method, httplib2)
+                        else lost
+                    )
                 else:
                     # The body has been read and decompressed. Challenge parsing and
                     # SDK callbacks/error decoding can still fail or change the status.
@@ -523,6 +597,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     if type(conn) is Connection:
                         conn._refusal_response = None
                         conn._success_response = None
+                        conn._body_source = None
                         conn._chunk_response = None
                 # Leave the read exception behind before raising the per-request marker.
                 raise marker
@@ -556,14 +631,18 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                 raise SafeGoogleError(
                     status=None, reason="unknown", retryable=False, attempt=1, operation=operation
                 ) from None
+            if exc is body_lost and started:
+                pending = _MutationDeliveryUnknown(operation)
+                raise pending from None
             if exc is not lost or not started:
                 raise
             raise _MutationDeliveryUnknown(operation) from None
     except Exception as exc:
         if not started:
-            raise TestWriteClientError(
+            pending = TestWriteClientError(
                 "test_write_guard_failed", "Test mutation could not be sent safely"
-            ) from None
+            )
+            raise pending from None
         if rejection is None:
             # An exception replayed by a callback cannot establish a wire refusal.
             try:
@@ -584,14 +663,21 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         interrupted = True
         raise
     finally:
+        # Never infer a pending failure from the caller's exception handler.
+        preserve = pending is not None and sys.exception() is pending
+        pending = None
         if owned is not None:
-            # Outside refusals and interrupts, only OSError is suppressed as before.
             try:
                 owned.close()
             except OSError:
                 pass
             except Exception:
-                if rejection is None and not incomplete_refusal and not interrupted:
+                if (
+                    rejection is None
+                    and not incomplete_refusal
+                    and not interrupted
+                    and not preserve
+                ):
                     raise
 
     # A callback can turn an SDK error into an apparent normal return.
