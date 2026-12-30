@@ -21,7 +21,7 @@ from http.client import (
     LineTooLong,
     ResponseNotReady,
 )
-from types import CodeType
+from types import CodeType, MethodType
 from typing import Any, Protocol, TypeGuard, cast
 
 from tridentine_calendar_google_sync.google_errors import (
@@ -389,6 +389,36 @@ def _current_body_failure(
     return True
 
 
+class _MappingEvidence:
+    """One dedicated transport, from completed wire reply to normal SDK return."""
+
+    reply: tuple[Any, bytes, int] | None = None
+    candidate: object | None = None
+    returned = False
+
+    def matches(self, response: Any, content: bytes) -> bool:
+        # Consume the binding before calling the processor. A second call
+        # invalidates the first result even if the second processor raises.
+        reply, self.reply = self.reply, None
+        self.candidate = None
+        return (
+            reply is not None
+            and response is reply[0]
+            and content is reply[1]
+            and type(response.status) is int
+            and response.status == reply[2]
+        )
+
+    def confirm(self, value: object) -> None:
+        # Only inspect a plain JSON dict. Leave custom mappings and their
+        # potentially stateful iterators to the existing shape check.
+        self.returned = (
+            type(value) is dict
+            and value is self.candidate
+            and all(type(key) is str for key in value)
+        )
+
+
 @contextmanager
 def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     """Own one Calendar transport. The shared read and refresh transport stays intact."""
@@ -398,6 +428,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
     refusal_reason = "forbidden"
     operation = "events.import" if method == "POST" else "events.patch"
     owned = None
+    mapping = _MappingEvidence()
     incomplete_refusal = False
     interrupted = False
     pending: TestWriteClientError | _MutationDeliveryUnknown | None = None
@@ -592,6 +623,22 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                             refusal_reason = _forbidden_reason(content)
                         elif rejection == 429:
                             refusal_reason = "rate_limited"
+                    if (
+                        type(conn) is Connection
+                        and conn._claimed_here
+                        and claimed
+                        and started
+                        and verb == method
+                        and verb in ("POST", "PATCH")
+                        and type(response) is httplib2.Response
+                        and type(content) is bytes
+                        and type(conn.body_status) is int
+                        and 200 <= conn.body_status < 300
+                        and response.status == conn.body_status
+                    ):
+                        # Successful return from _conn_request includes decompression.
+                        # JsonModel also returns a dict for a completed 204.
+                        mapping.reply = response, content, conn.body_status
                     return response, content
                 finally:
                     if type(conn) is Connection:
@@ -620,6 +667,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # before_request can still refresh via the original auth request, even
         # when the refresh itself uses POST. Only the Calendar call is guarded.
         authorized._request = shared._request
+        authorized._mapping_evidence = mapping
         authorized.request = partial(authorized.request, connection_type=Connection)
         try:
             yield authorized
@@ -666,6 +714,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # Never infer a pending failure from the caller's exception handler.
         preserve = pending is not None and sys.exception() is pending
         pending = None
+        mapping.reply = mapping.candidate = None
         if owned is not None:
             try:
                 owned.close()
@@ -677,6 +726,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     and not incomplete_refusal
                     and not interrupted
                     and not preserve
+                    and not mapping.returned
                 ):
                     raise
 
@@ -718,13 +768,15 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
     """Return the SDK value and whether this request's successful body failed UTF-8 decoding."""
     decoder = _sdk_json_decoder(request)
     observed: UnicodeDecodeError | None = None
+    mapping: _MappingEvidence | None = None
 
     # SDK callbacks also run for HTTP errors. Bind the evidence to the original
     # JSON processor, its actual failing function, and the exception leaving execute.
     def process_response(response: Any, content: bytes) -> object:
         nonlocal observed
+        current = mapping is not None and mapping.matches(response, content)
         try:
-            return process(response, content)
+            value = process(response, content)
         except UnicodeDecodeError as exc:
             # A re-raised exception retains its old traceback. Require the direct
             # response -> deserialize call for this invocation, with no older tail.
@@ -745,6 +797,15 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
             ):
                 observed = exc
             raise
+        if (
+            current
+            and mapping is not None
+            and type(value) is dict
+            and type(process) is MethodType
+            and "deserialize" not in vars(process.__self__)
+        ):
+            mapping.candidate = value
+        return value
 
     if decoder is not None:
         process = request.postproc
@@ -752,7 +813,15 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
         if decoder is not None:
             request.postproc = process_response
         with _mutation_http(request, method) as http:
-            return request.execute(http=http, num_retries=0), False
+            if decoder is not None:
+                mapping = getattr(http, "_mapping_evidence", None)
+            try:
+                value = request.execute(http=http, num_retries=0)
+                if mapping is not None and request.postproc is process_response:
+                    mapping.confirm(value)
+                return value, False
+            finally:
+                value = None
     except UnicodeDecodeError as exc:
         if exc is not observed:
             raise

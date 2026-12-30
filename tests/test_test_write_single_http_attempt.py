@@ -2836,9 +2836,8 @@ def test_mutation_error_unrelated_close(tmp_path, monkeypatch):
     except LookupError:
         result = wire.execute()
     wire.check(result)
-    assert not result.success and result.safe_findings == ("unknown",)
-    assert wire.final_get == 0
-    _evidence(tmp_path, result)
+    assert wire.last_error is None
+    _assert_mapping_read(tmp_path, wire, result)
 
 
 def _fail_owned_close(monkeypatch, failure):
@@ -3145,7 +3144,10 @@ def test_close_does_not_extend_recovery(tmp_path, monkeypatch, kind):
         assert service.events == [{**wire.desired, "etag": "other-version"}]
     if kind in ("headers", "partial-500"):
         assert observed == [str(status).encode()] and wire.sdk_errors == ["_InterruptedSend"]
-    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    if kind == "204":
+        _assert_mapping_missing_id(tmp_path, wire, result)
+    else:
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
 
 
 @pytest.mark.parametrize(
@@ -3359,6 +3361,9 @@ def test_owned_close_without_refusal(tmp_path, monkeypatch, status, kind, sdk_er
         assert wire.order == ["list", "import", "uid"] and wire.final_get == 1
         assert result.api_call_count == 3
         _check_reconciliation(tmp_path, wire, result, recovered=True)
+    elif failure is RuntimeError and kind == "ok":
+        assert wire.last_error is None
+        _assert_mapping_read(tmp_path, wire, result)
     elif failure is RuntimeError:
         # The close error takes precedence even when a lookup would find a match.
         assert type(wire.last_error) is SafeGoogleError
@@ -3371,6 +3376,353 @@ def test_owned_close_without_refusal(tmp_path, monkeypatch, status, kind, sdk_er
         if wire.last_error:
             _assert_detached(wire.last_error)
         _evidence(tmp_path, result)
+
+
+def _assert_mapping_read(tmp_path, wire, result, reason=None):
+    wire.check(result)
+    before = ["list", "get", "patch"] if wire.method == "PATCH" else ["list", "import"]
+    assert wire.order == [*before, "get"] and wire.final_get == 1
+    assert result.api_call_count == len(before) + 1
+    assert not result.recovered_after_uncertain and result.schema_version == "1.0"
+    assert result.success is result.read_back_verified is (reason is None)
+    assert result.stopped is (reason is not None)
+    assert result.safe_findings == (() if reason is None else (reason,))
+    assert [(e.phase.value, e.status.value) for e in result.journal.entries] == [
+        ("preflight", "succeeded"),
+        ("mutation", "succeeded"),
+        ("read_back", "succeeded" if reason is None else "failed"),
+    ]
+    _evidence(tmp_path, result)
+
+
+def _assert_mapping_missing_id(tmp_path, wire, result):
+    wire.check(result)
+    assert wire.order == ["list", "import"] and wire.final_get == 0
+    assert result.schema_version == "2.0" and result.state.value == "failed"
+    assert result.stopped and not result.success and not result.read_back_verified
+    assert not result.recovered_after_uncertain and result.api_call_count == 2
+    assert result.safe_findings == ("test_write_read_back_identity_missing",)
+    assert [(e.phase.value, e.status.value, e.api_call_count) for e in result.journal.entries] == [
+        ("preflight", "succeeded", 1),
+        ("mutation", "succeeded", 2),
+        ("read_back", "failed", 2),
+    ]
+    _evidence(tmp_path, result)
+
+
+def _mapping_exchange(tmp_path, monkeypatch, operation, status=200, outcome="applied"):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status, outcome)
+    response = dict(wire.desired)
+
+    def reply():
+        service.mutate()
+        if status == 204:
+            return _reply(status, data=b"")
+        return _reply(status, value=response)
+
+    def read(path):
+        if not wire.completed:
+            return service.preflight(path)
+        wire.final_get += 1
+        assert "iCalUID" not in parse_qs(urlsplit(path).query)
+        assert urlsplit(path).path.endswith("/" + wire.desired["id"])
+        if outcome == "unchanged":
+            return _reply(404)
+        if isinstance(outcome, int):
+            return _reply(outcome)
+        assert len(service.events) == 1
+        event = dict(service.events[0])
+        if outcome == "missing-etag":
+            del event["etag"]
+        if outcome == "wrong-id":
+            event["id"] = "different"
+        if outcome == "mismatch":
+            event["summary"] = "different"
+        return _reply(value=event)
+
+    wire.mutate = reply
+    wire.read = read
+    return wire, service, response
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize("failure", [None, OSError, RuntimeError, KeyboardInterrupt, SystemExit])
+def test_mapping_close_priority(tmp_path, monkeypatch, operation, failure):
+    wire, service, _ = _mapping_exchange(tmp_path, monkeypatch, operation)
+    calls = _fail_owned_close(monkeypatch, failure)
+    if failure in (KeyboardInterrupt, SystemExit):
+        with pytest.raises(failure):
+            wire.execute()
+        assert wire.started == wire.completed == wire.counts["http_request"] == 1
+        assert not wire.reconnects and not wire.final_get
+        assert all(req.postproc is original for req, original in wire.requests)
+    else:
+        _assert_mapping_read(tmp_path, wire, wire.execute())
+    assert calls == ["MutationHttp"] and service.applied == 1
+
+
+@pytest.mark.parametrize(
+    ("operation", "status", "kind"),
+    [
+        ("add", 201, "no-etag"),
+        ("bootstrap", 200, "empty"),
+        ("add", 200, "missing"),
+        ("add", 200, "blank"),
+        ("bootstrap", 200, "number"),
+        ("add", 204, "empty"),
+        ("update", 202, "other"),
+        ("update", 200, "missing"),
+        ("update", 204, "empty"),
+    ],
+)
+def test_mapping_close_identity(tmp_path, monkeypatch, operation, status, kind):
+    wire, _, response = _mapping_exchange(tmp_path, monkeypatch, operation, status)
+    if kind == "empty":
+        response.clear()
+    elif kind == "missing":
+        del response["id"]
+    elif kind == "no-etag":
+        del response["etag"]
+    else:
+        response["id"] = {"blank": "", "number": 9, "other": "different"}[kind]
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    if operation == "update" or kind == "no-etag":
+        _assert_mapping_read(tmp_path, wire, result)
+    else:
+        _assert_mapping_missing_id(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize(
+    ("status", "attribute"),
+    [
+        (200, 400),
+        (200, 503),
+        (204, 400),
+        (204, 503),
+        (200, 401),
+        (200, 403),
+        (200, 412),
+        (200, 429),
+        (200, "reason"),
+        (200, "decode"),
+    ],
+)
+def test_mapping_close_attributes(tmp_path, monkeypatch, status, attribute):
+    class CloseError(RuntimeError):
+        status_code = attribute if isinstance(attribute, int) else None
+        error_details = [{"reason": "backendError"}] if attribute == "reason" else []
+
+    def failure(message):
+        if attribute == "decode":
+            return UnicodeDecodeError("utf-8", b"\xff", 0, 1, message)
+        return CloseError(message)
+
+    wire, _, _ = _mapping_exchange(tmp_path, monkeypatch, "bootstrap", status)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and not wire.classified
+    if status == 204:
+        _assert_mapping_missing_id(tmp_path, wire, result)
+    else:
+        _assert_mapping_read(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        ("mismatch", "test_write_read_back_mismatch"),
+        ("wrong-id", "test_write_read_back_mismatch"),
+        ("missing-etag", "test_write_read_back_etag_missing"),
+        ("unchanged", "not_found"),
+        (403, "forbidden"),
+        (412, "test_write_guard_failed"),
+        ("other", None),
+    ],
+)
+def test_mapping_close_verification(tmp_path, monkeypatch, failure, outcome, reason):
+    wire, service, _ = _mapping_exchange(tmp_path, monkeypatch, "add", outcome=outcome)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    assert service.applied == int(outcome not in ("other", "unchanged"))
+    _assert_mapping_read(tmp_path, wire, result, reason)
+
+
+@pytest.mark.parametrize(
+    ("status", "apparent", "reason"),
+    [
+        (200, 204, "unknown"),
+        (500, 200, "unknown"),
+        (401, 200, "unauthorized"),
+        (403, 200, "forbidden"),
+        (412, 200, "etag_conflict"),
+        (429, 200, "rate_limited"),
+    ],
+)
+def test_mapping_close_callback_status(tmp_path, monkeypatch, status, apparent, reason):
+    wire, _, _ = _mapping_exchange(tmp_path, monkeypatch, "bootstrap", status, "other")
+
+    def change(response):
+        assert response.status == status
+        response.status = apparent
+
+    wire.callback = change
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    result = wire.execute()
+    wire.check(result)
+    assert calls == ["MutationHttp"] and not wire.sdk_errors
+    assert wire.order == ["list", "import"] and wire.final_get == 0
+    assert not result.success and not result.recovered_after_uncertain
+    assert result.safe_findings == (reason,)
+    assert result.journal.entries[-1].phase.value == "mutation"
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["response", "body", "returned-copy", "raise", "previous", "repeat", "decoder", "key"],
+)
+def test_mapping_close_requires_current_result(tmp_path, monkeypatch, kind):
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+    from googleapiclient.http import HttpRequest
+
+    wire, _, _ = _mapping_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    request = AuthorizedHttp.request
+    execute = HttpRequest.execute
+    previous = RuntimeError(_PRIVATE)
+    with pytest.raises(RuntimeError):
+        raise previous
+
+    def substitute(http, uri, method="GET", **kwargs):
+        response, content = request(http, uri, method, **kwargs)
+        if method == wire.method:
+            if kind == "response":
+                response = httplib2.Response({"status": "200"})
+            if kind == "body":
+                content = memoryview(content).tobytes()
+        return response, content
+
+    def finish(req, *args, **kwargs):
+        value = execute(req, *args, **kwargs)
+        if req.method == wire.method:
+            assert type(value) is dict and value["id"] == wire.desired["id"]
+            if kind == "repeat":
+                # A wrapper calls postproc a second time, swallows the error,
+                # then returns the first result.
+                with pytest.raises(UnicodeDecodeError):
+                    req.postproc(httplib2.Response({"status": "200"}), b"\xff")
+            if kind == "returned-copy":
+                return dict(value)
+            if kind == "raise":
+                raise TimeoutError(_PRIVATE)
+            if kind == "previous":
+                raise previous
+        return value
+
+    if kind in ("decoder", "key"):
+        create = HttpRequest.__init__
+
+        def inject(req, *args, **kwargs):
+            create(req, *args, **kwargs)
+            if req.method == wire.method:
+                data = dict(wire.desired)
+                if kind == "key":
+                    data[1] = "not a JSON key"
+                monkeypatch.setattr(req.postproc.__self__, "deserialize", lambda _: data)
+
+        monkeypatch.setattr(HttpRequest, "__init__", inject)
+    monkeypatch.setattr(AuthorizedHttp, "request", substitute)
+    monkeypatch.setattr(HttpRequest, "execute", finish)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize("kind", ["dict", "subclass", "mapping", "iteration-error"])
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+def test_mapping_close_custom_processor(tmp_path, monkeypatch, kind, failure):
+    from collections import UserDict
+
+    from googleapiclient.http import HttpRequest
+
+    wire, _, _ = _mapping_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, failure)
+    iterations = []
+
+    class Custom(dict if kind == "subclass" else UserDict):
+        def __iter__(self):
+            iterations.append(1)
+            if kind == "iteration-error":
+                raise ValueError(_PRIVATE)
+            return super().__iter__()
+
+    create = HttpRequest.__init__
+
+    def replace(req, *args, **kwargs):
+        create(req, *args, **kwargs)
+        if req.method == wire.method:
+            factory = dict if kind == "dict" else Custom
+            req.postproc = lambda *_: factory(wire.desired)
+            wire.requests[-1] = req, req.postproc
+
+    monkeypatch.setattr(HttpRequest, "__init__", replace)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    assert len(iterations) == int(failure is None and kind != "dict")
+    if failure is not None or kind == "iteration-error":
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+    else:
+        _assert_mapping_read(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize("stage", ["before", "detached", "socket", "after"])
+def test_mapping_close_release(tmp_path, monkeypatch, stage):
+    import httplib2
+
+    wire, _, _ = _mapping_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = []
+    close = httplib2.Http.close
+    release = _Socket.close
+
+    def stop(sock):
+        if sock in wire.mutation_sockets:
+            assert not calls[0]().connections and sock.connection.sock is None
+            if stage == "detached":
+                raise RuntimeError(_PRIVATE)
+            release(sock)
+            if stage == "socket":
+                raise RuntimeError(_PRIVATE)
+        else:
+            release(sock)
+
+    def cleanup(http):
+        assert type(http).__name__ == "MutationHttp"
+        calls.append(weakref.ref(http))
+        if stage == "before":
+            assert len(http.connections) == 1
+            raise RuntimeError(_PRIVATE)
+        close(http)
+        assert stage == "after"
+        raise RuntimeError(_PRIVATE)
+
+    monkeypatch.setattr(_Socket, "close", stop)
+    monkeypatch.setattr(httplib2.Http, "close", cleanup)
+    result = wire.execute()
+    assert len(calls) == 1
+    sock = wire.mutation_sockets[0]
+    assert sock.closed is (stage in ("socket", "after"))
+    assert (sock.connection.sock is None) is (stage != "before")
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert wire.order == ["list", "import", "get"] and wire.final_get == 1
+    assert result.api_call_count == 3 and result.mutation_retry_count == 0
+    assert result.success and result.read_back_verified and not result.recovered_after_uncertain
+    assert all(req.postproc is original for req, original in wire.requests)
+    _evidence(tmp_path, result)
 
 
 @pytest.mark.parametrize("status", [401, 403, 412, 429])

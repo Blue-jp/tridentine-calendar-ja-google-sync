@@ -326,12 +326,35 @@ input to the current HTTP call. The adapter distinguishes this request's
 body failure from other losses and checks that the same failure is still
 pending at close. An exception in the caller is not such evidence.
 
-Confirmed and interrupted refusals retain their stop rules. Ordinary close
-failures do not mask interrupts. An interrupt from close itself propagates.
-Transport close continues to ignore `OSError`. Other ordinary close errors
-can still replace a normal return, an SDK decode error or an unusable return
-value. They do not grant new recovery for send or header failures, timeouts,
-connection resets or 5xx responses.
+Confirmed and interrupted refusals retain their stop rules. An ordinary
+close error cannot mask an interrupt. An interrupt from close itself
+propagates. Transport close continues to ignore `OSError`.
+
+A completed 2xx reply can also take precedence over an ordinary close
+error. The connection must have claimed and started this import or patch
+and returned the response after reading and decompressing the body. The
+standard SDK JSON processor must receive that same response and body
+with the original status. The SDK call must return the very same plain
+dictionary with string keys that the processor produced. A callback that
+changes a refusal to an apparent success cannot establish this evidence.
+Status or reason attributes on the close error cannot turn a confirmed
+dictionary return into a rejection or a recovery lookup.
+
+The runner still verifies the event before reporting success. An Add
+uses the returned ID for the ordinary read-back. A missing, empty or
+non-string ID stops with the existing v2 missing-identity result and no
+lookup. This includes a 204, which the SDK represents as an empty
+dictionary. An Update reads the planned ID even for a 204. A failed
+read-back stops verification. Neither path starts uncertain-outcome
+reconciliation or resends the mutation.
+
+This protection does not cover UTF-8 decoding failures, malformed JSON
+returned as text, other unusable SDK returns or custom processors.
+An ordinary close error other than `OSError` can still replace those
+outcomes and affect their classification. The existing rules for send
+and header failures, timeouts, connection resets and 5xx replies remain
+unchanged. When upgrading the SDK or HTTP libraries, recheck response
+and body identity, callback order, JSON return types and 204 handling.
 
 Closing the transport is separate from `fp.close()` inside `read()`. A failure
 partway through transport cleanup can leave a socket or subsequent cleanup
