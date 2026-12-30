@@ -1393,6 +1393,7 @@ def _assert_chunk_released(wire, refs):
     assert sock.connection._receiving is None
     assert getattr(sock.connection, "_chunk_response", None) is None
     assert getattr(sock.connection, "_success_response", None) is None
+    assert getattr(sock.connection, "_body_source", None) is None
     assert all(req.postproc is original for req, original in wire.requests)
     gc.collect()
     assert len(refs) == 1 and refs[0]() is None
@@ -2155,12 +2156,11 @@ def test_success_body_oserror_owned_close(tmp_path, monkeypatch, failure):
     refs, seen = _interrupt_body(wire, 200, ssl.SSLEOFError)
     result = wire.execute()
     assert calls == ["MutationHttp"] and seen == ["body"] and service.applied == 1
-    if failure is RuntimeError:
-        _assert_http_stop(tmp_path, wire, result, None, "unknown")
-    else:
-        wire.check(result)
-        assert wire.final_get == 1
-        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    wire.check(result)
+    assert wire.sdk_errors == ["_InterruptedSend"]
+    assert wire.order == ["list", "get", "patch", "get"] and wire.final_get == 1
+    assert result.api_call_count == 4
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
     _assert_chunk_released(wire, refs)
 
 
@@ -2851,10 +2851,466 @@ def _fail_owned_close(monkeypatch, failure):
         close(http)
         if type(http).__name__ == "MutationHttp":
             calls.append(type(http).__name__)
-            raise failure(_PRIVATE)
+            if failure is not None:
+                raise failure(_PRIVATE)
 
     monkeypatch.setattr(httplib2.Http, "close", fail_close)
     return calls
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize("stage", ["authorize", "refresh", "connect", "claimed"])
+@pytest.mark.parametrize("failure", [None, OSError, RuntimeError])
+def test_close_preserves_preflight(tmp_path, monkeypatch, operation, stage, failure):
+    import httplib2
+
+    calls = _fail_owned_close(monkeypatch, failure)
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, 200, "unchanged")
+    reads = 1 + int(operation == "update")
+    seen = []
+
+    def fail():
+        seen.append(stage)
+        raise OSError(_PRIVATE)
+
+    if stage == "authorize":
+        before = wire.credentials.before_request
+
+        def authorize(request, method, url, headers):
+            if method == wire.method:
+                fail()
+            return before(request, method, url, headers)
+
+        monkeypatch.setattr(wire.credentials, "before_request", authorize)
+    elif stage == "refresh":
+        wire.case = "refresh-failed"
+    elif stage == "connect":
+        connect = wire.connect
+
+        def connect_once(conn):
+            if wire.reads == reads:
+                fail()
+            return connect(conn)
+
+        wire.connect = connect_once
+    else:
+        # The dedicated request has claimed the operation, but has not called send.
+        parent = httplib2.HTTPSConnectionWithTimeout
+        request = parent.request
+
+        def before_send(conn, verb, *args, **kwargs):
+            if verb == wire.method and conn.host != _AUTH_HOST:
+                fail()
+            return request(conn, verb, *args, **kwargs)
+
+        monkeypatch.setattr(parent, "request", before_send)
+
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and seen == ([] if stage == "refresh" else [stage])
+    wire.check(result, sent=0, auth=int(stage == "refresh"))
+    assert wire.completed == wire.partial == wire.final_get == service.applied == 0
+    assert wire.reads == result.api_call_count == reads
+    assert type(wire.last_error) is ClientError
+    assert wire.last_error.code == "test_write_guard_failed"
+    _assert_detached(wire.last_error)
+    assert result.state.value == result.journal.state.value == "failed"
+    assert result.stopped and not result.success
+    assert not result.read_back_verified and not result.recovered_after_uncertain
+    assert result.safe_findings == ("test_write_guard_failed",)
+    assert [(e.phase.value, e.status.value) for e in result.journal.entries] == [
+        ("preflight", "failed")
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("operation", ["add", "bootstrap", "update"])
+@pytest.mark.parametrize("fault", [OSError, ssl.SSLEOFError])
+@pytest.mark.parametrize("failure", [None, OSError, RuntimeError])
+def test_close_preserves_body_interruption(tmp_path, monkeypatch, operation, fault, failure):
+    calls = _fail_owned_close(monkeypatch, failure)
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, 200, "applied")
+    refs, seen = _interrupt_body(wire, 200, fault)
+    result = wire.execute()
+    assert seen == ["body"] and service.applied == 1 and calls == ["MutationHttp"]
+    wire.check(result)
+    assert wire.sdk_errors == ["_InterruptedSend"]
+    assert wire.final_get == 1 and result.api_call_count == 3 + int(operation == "update")
+    assert wire.order == (
+        ["list", "get", "patch", "get"] if operation == "update" else ["list", "import", "uid"]
+    )
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (200, "cut"),
+        (201, "chunked"),
+        (202, "gzip"),
+        (299, "deflate"),
+        (200, "zlib"),
+        (200, "size"),
+        (201, "trailer"),
+        (200, "close"),
+    ],
+)
+def test_close_preserves_body_origin(tmp_path, monkeypatch, status, kind):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire, service = _body_exchange(tmp_path, monkeypatch, "update", status, "applied")
+    if kind == "close":
+        refs, seen = _interrupt_body(wire, status, OSError, "close")
+    else:
+        refs = _track_chunk_response(wire)
+
+        def reply():
+            service.mutate()
+            if kind in ("size", "trailer"):
+                return _chunk_reply(status, b"", kind)
+            return _broken_body(status, kind)
+
+        wire.mutate = reply
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and service.applied == 1
+    if kind == "close":
+        assert seen == ["close"]
+    elif kind not in ("size", "trailer"):
+        expected = "IncompleteRead" if kind in ("cut", "chunked") else "FailedToDecompressContent"
+        assert [type(e).__name__ for e in wire.body_errors] == [expected]
+        wire.body_errors.clear()  # Drop the test observer's traceback before checking lifetime.
+    wire.check(result)
+    assert wire.final_get == 1 and result.api_call_count == 4
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize(
+    ("operation", "outcome"),
+    [
+        ("add", "unchanged"),
+        ("update", "mismatch"),
+        ("bootstrap", "missing-id"),
+        ("update", "wrong-id"),
+        ("update", "missing-etag"),
+        ("add", "applied-and-other"),
+        ("bootstrap", "second-page-failed"),
+        ("update", "read-failed"),
+        ("bootstrap", "other"),
+    ],
+)
+def test_close_preserves_lookup_outcome(tmp_path, monkeypatch, operation, outcome):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, 200, outcome)
+    refs, seen = _interrupt_body(wire, 200, ssl.SSLEOFError)
+    result = wire.execute()
+    wire.check(result)
+    assert seen == ["body"] and calls == ["MutationHttp"]
+    assert service.applied == int(outcome not in ("unchanged", "other"))
+    assert wire.final_get == 1 + int(outcome == "second-page-failed")
+    assert result.api_call_count == 2 + int(operation == "update") + wire.final_get
+    if outcome == "other":
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    else:
+        if outcome == "unchanged":
+            assert not service.events
+        ambiguous = outcome == "applied-and-other"
+        if ambiguous:
+            assert len(service.events) == 2
+        code = "duplicate_identity" if ambiguous else "write_outcome_uncertain"
+        _check_reconciliation(tmp_path, wire, result, recovered=False, code=code)
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("kind", ["cut", "gzip"])
+@pytest.mark.parametrize("source", ["reader", "connection", "status"])
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+def test_close_requires_current_body(tmp_path, monkeypatch, kind, source, failure):
+    calls = _fail_owned_close(monkeypatch, failure)
+    payload = _broken_body(200, kind)
+    wire, service = _error_exchange(tmp_path, monkeypatch, "bootstrap", 200, payload, "applied")
+    refs = _track_chunk_response(wire)
+    used = []
+
+    class Stream(wire.response_stream):
+        def readline(self, *args):
+            line = super().readline(*args)
+            if line == b"\r\n" and source == "reader":
+                refs[0]().read = foreign.read
+                used.append("reader")
+            return line
+
+        def read(self, *args):
+            if source == "status":
+                assert wire.mutation_sockets[0].connection.body_status == refs[0]().status == 200
+                refs[0]().status = 201
+                used.append("status")
+            return super().read(*args)
+
+    wire.response_stream = Stream
+    with HTTPResponse(SimpleNamespace(makefile=lambda *args: io.BytesIO(payload))) as foreign:
+        foreign.begin()
+        if source == "connection":
+            original = HTTPConnection.getresponse
+
+            def other(conn):
+                response = original(conn)
+                if wire.mutation_sockets and conn is wire.mutation_sockets[0].connection:
+                    used.append("connection")
+                    return foreign
+                return response
+
+            monkeypatch.setattr(HTTPConnection, "getresponse", other)
+        result = wire.execute()
+    assert used == [source] and calls == ["MutationHttp"] and service.applied == 1
+    assert wire.sdk_errors == ["_InterruptedSend"]
+    if failure is None:
+        # Preserve the pre-existing recovery classification on a clean close.
+        wire.check(result)
+        assert wire.final_get == 1
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    else:
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "partial",
+        "headers",
+        "partial-500",
+        "nested",
+        "reused",
+        "callback",
+        "decode",
+        "non-mapping",
+        "bad-json",
+        "204",
+        "502",
+        "504",
+    ],
+)
+def test_close_does_not_extend_recovery(tmp_path, monkeypatch, kind):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", 200, "other")
+    if kind == "partial":
+        wire.case = "partial"
+    elif kind in ("headers", "partial-500"):
+        status = 500 if kind == "partial-500" else 200
+        observed = _interrupt_response(wire, "reset", status)
+    elif kind == "nested":
+
+        class Stream(io.BytesIO):
+            def read(self, *args):
+                source = SimpleNamespace(makefile=lambda *a: io.BytesIO(_broken_body(200, "cut")))
+                with HTTPResponse(source) as other:
+                    other.begin()
+                    return other.read()
+
+        wire.response_stream = Stream
+    elif kind == "reused":
+        prior = OSError(_PRIVATE)
+        with pytest.raises(OSError):
+            raise prior
+        _interrupt_body(wire, 200, lambda _: prior)
+    elif kind == "callback":
+        prior = _MutationDeliveryUnknown("events.import")
+
+        def callback(response):
+            assert response.status == 200
+            raise prior
+
+        wire.callback = callback
+    else:
+        payload = {
+            "decode": _reply(data=b"\xff"),
+            "non-mapping": _reply(value=[1]),
+            "bad-json": _reply(data=b"{"),
+            "204": _reply(204, data=b""),
+            "502": _reply(502),
+            "504": _reply(504),
+        }[kind]
+
+        def reply():
+            service.mutate()
+            return payload
+
+        wire.mutate = reply
+
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and service.applied == 0
+    if kind == "partial":
+        assert wire.partial == 1 and wire.completed == 0
+    else:
+        assert service.events == [{**wire.desired, "etag": "other-version"}]
+    if kind in ("headers", "partial-500"):
+        assert observed == [str(status).encode()] and wire.sdk_errors == ["_InterruptedSend"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize(
+    ("first", "last"),
+    [
+        (None, KeyboardInterrupt),
+        (None, SystemExit),
+        (SystemExit, KeyboardInterrupt),
+        (KeyboardInterrupt, SystemExit),
+    ],
+)
+def test_close_interrupt_takes_precedence(tmp_path, monkeypatch, first, last):
+    calls = _fail_owned_close(monkeypatch, last)
+    wire, service = _body_exchange(tmp_path, monkeypatch, "bootstrap", 200, "applied")
+    refs, seen = _interrupt_body(wire, 200, first or OSError)
+    with pytest.raises(last):
+        wire.execute()
+    assert seen == ["body"] and calls == ["MutationHttp"] and service.applied == 1
+    assert wire.completed == wire.started == wire.counts["http_request"] == 1
+    assert wire.final_get == wire.reconnects == 0
+    _assert_chunk_released(wire, refs)
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+def test_close_decompression_requires_standard_reader(tmp_path, monkeypatch, failure):
+    calls = _fail_owned_close(monkeypatch, failure)
+    payload = _broken_body(200, "gzip")
+    wire, service = _error_exchange(tmp_path, monkeypatch, "bootstrap", 200, payload, "applied")
+    reader = HTTPResponse.read
+    used = []
+
+    def read(response, *args):
+        if wire.completed and not used:
+            used.append("other")
+            return reader(other)
+        return reader(response, *args)
+
+    with HTTPResponse(SimpleNamespace(makefile=lambda *args: io.BytesIO(payload))) as other:
+        other.begin()
+        monkeypatch.setattr(HTTPResponse, "read", read)
+        result = wire.execute()
+    assert used == ["other"] and calls == ["MutationHttp"] and service.applied == 1
+    assert wire.sdk_errors == ["_InterruptedSend"]
+    if failure is None:
+        wire.check(result)
+        assert wire.final_get == 1
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    else:
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize("stage", ["refresh", "body"])
+def test_close_preserves_failure_inside_handler(tmp_path, monkeypatch, stage):
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire = _setup(
+        tmp_path, monkeypatch, False, "refresh-failed" if stage == "refresh" else "normal"
+    )
+    if stage == "body":
+        service = _BodyService(wire, "cut")
+    try:
+        raise LookupError("caller")
+    except LookupError as outer:
+        result = wire.execute()
+        assert wire.last_error.__context__ is None or wire.last_error.__context__ is outer
+    assert calls == ["MutationHttp"] and wire.last_error.__cause__ is None
+    assert _PRIVATE not in "".join(traceback.format_exception(wire.last_error))
+    wire.check(result, sent=int(stage == "body"), auth=int(stage == "refresh"))
+    if stage == "body":
+        assert service.applied == 1 and wire.final_get == 1
+        assert result.success and result.recovered_after_uncertain
+    else:
+        assert result.journal.entries[-1].phase.value == "preflight"
+        assert result.safe_findings == ("test_write_guard_failed",) and wire.final_get == 0
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize("stage", ["refresh", "body"])
+def test_close_preserves_cli_evidence(tmp_path, monkeypatch, capsys, stage):
+    from tridentine_calendar_google_sync import cli
+
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    wire = _setup(
+        tmp_path, monkeypatch, False, "refresh-failed" if stage == "refresh" else "normal"
+    )
+    if stage == "body":
+        service = _BodyService(wire, "gzip")
+    code, journal, text = _run_bootstrap_cli(tmp_path, monkeypatch, wire, "json")
+    report = json.loads(text)
+    verify_test_write_json_report(report, journal)
+    attempts = int(stage == "body")
+    assert calls == ["MutationHttp"] and wire.counts["http_request"] == attempts
+    assert wire.reconnects == report["mutation_retry_count"] == 0
+    assert wire.started == wire.completed == report["mutation_attempt_count"] == attempts
+    assert report["api_call_count"] == wire.reads + attempts
+    if stage == "body":
+        assert service.applied == 1 and wire.final_get == 1 and code == cli.EXIT_VALID
+        assert report["success"] and report["recovered_after_uncertain"]
+    else:
+        assert code == cli.EXIT_FATAL_GUARD and wire.final_get == 0
+        assert journal.entries[-1].phase.value == "preflight"
+        assert report["safe_findings"] == ["test_write_guard_failed"]
+    _assert_detached(wire.last_error)
+    captured = capsys.readouterr()
+    assert _PRIVATE not in captured.out + captured.err + text + repr(journal)
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError])
+def test_close_interrupted_socket_release(tmp_path, monkeypatch, failure):
+    import httplib2
+
+    calls = []
+    clear = []
+    failed = []
+    inside = False
+    close_http = httplib2.Http.close
+    close_socket = _Socket.close
+    clear_list = httplib2.Credentials.clear
+
+    def track(http):
+        nonlocal inside
+        assert type(http).__name__ == "MutationHttp"
+        calls.append(weakref.ref(http))
+        inside = True
+        try:
+            close_http(http)
+        finally:
+            inside = False
+            assert not http.connections
+
+    def fail(sock):
+        if inside:
+            failed.append(weakref.ref(sock))
+            raise failure(_PRIVATE)
+        close_socket(sock)
+
+    def record(item):
+        if inside:
+            clear.append(type(item).__name__)
+        clear_list(item)
+
+    with monkeypatch.context() as scope:
+        wire, service = _body_exchange(tmp_path, scope, "bootstrap", 200, "applied")
+        refs, seen = _interrupt_body(wire, 200, OSError)
+        scope.setattr(httplib2.Http, "close", track)
+        scope.setattr(_Socket, "close", fail)
+        scope.setattr(httplib2.Credentials, "clear", record)
+        result = wire.execute()
+    assert len(calls) == 1 and seen == ["body"] and service.applied == 1
+    sock = wire.mutation_sockets[0]
+    assert len(failed) == 1 and failed[0]() is sock
+    assert not sock.closed and sock.connection.sock is None and not clear
+    assert wire.counts["http_request"] == 1 and wire.reconnects == 0
+    assert result.mutation_attempt_count == 1 and result.mutation_retry_count == 0
+    assert wire.order == ["list", "import", "uid"] and wire.final_get == 1
+    assert result.api_call_count == 3 and result.read_retry_count == 0
+    _check_reconciliation(tmp_path, wire, result, recovered=True)
+    assert all(req.postproc is original for req, original in wire.requests)
+    assert sock.connection._success_response is None
+    assert getattr(sock.connection, "_body_source", None) is None
+    gc.collect()
+    assert refs[0]() is None
+    # The test harness keeps the connections and the public error traceback alive.
+    del sock, service, wire
+    gc.collect()
+    assert calls[0]() is None
 
 
 @pytest.mark.parametrize(
@@ -2898,7 +3354,12 @@ def test_owned_close_without_refusal(tmp_path, monkeypatch, status, kind, sdk_er
     assert service.applied == int(applied)
     if not applied:
         assert service.events == [{**wire.desired, "etag": "other-version"}]
-    if failure is RuntimeError:
+    if failure is RuntimeError and kind == "cut":
+        wire.check(result)
+        assert wire.order == ["list", "import", "uid"] and wire.final_get == 1
+        assert result.api_call_count == 3
+        _check_reconciliation(tmp_path, wire, result, recovered=True)
+    elif failure is RuntimeError:
         # The close error takes precedence even when a lookup would find a match.
         assert type(wire.last_error) is SafeGoogleError
         _assert_http_stop(tmp_path, wire, result, None, "unknown")
