@@ -13,7 +13,9 @@ import json
 import os
 import stat
 import sys
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -318,8 +320,19 @@ class ProductionExecutionJournal(StrictFrozenModel):
         return self
 
 
+@dataclass(slots=True)
+class _JournalIO:
+    """In-memory progress only. Never serialize this into a journal, report or result."""
+
+    stage: str = "acquire"
+    persistence: Literal["not_started", "write_started", "write_complete", "synced"] = "not_started"
+    cleanup_failures: list[str] = field(default_factory=list)
+
+
 class ProductionExecutionJournalError(ValueError):
     """Content-free journal validation or I/O failure."""
+
+    _io: _JournalIO | None = None
 
     def __init__(self, code: str, public_message: str) -> None:
         self.code = code
@@ -880,15 +893,19 @@ def create_production_execution_journal_file(
             max_size=MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES,
         )
         return Path(path)
-    except SensitivePathError as exc:
+    except SensitivePathError:
         raise ProductionExecutionJournalError(
             "production_journal_create_failed",
             "Production execution journal could not be created safely",
-        ) from exc
+        ) from None
 
 
 if sys.platform == "win32":
     import msvcrt
+
+    from tridentine_calendar_google_sync.sensitive_paths import (
+        _windows_journal as _journal_descriptor,
+    )
 
     def _lock_descriptor(descriptor: int, *, exclusive: bool) -> None:
         """Acquire one Windows journal lock owned by the open descriptor."""
@@ -918,44 +935,103 @@ else:
         os.lseek(descriptor, 0, os.SEEK_SET)
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
-
-def _open_locked_journal(path: Path, *, exclusive: bool) -> int:
-    descriptor = -1
-    try:
-        flags = (os.O_RDWR | os.O_APPEND) if exclusive else os.O_RDONLY
-        flags |= getattr(os, "O_BINARY", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+    @contextmanager
+    def _journal_descriptor(
+        value: str | Path, *, append: bool, max_size: int, cleanup_failed: Callable[[str], None]
+    ) -> Iterator[tuple[Path, int, Callable[[], None]]]:
+        path = validate_sensitive_input_path(value, max_size=max_size)
+        flags = (os.O_RDWR | os.O_APPEND) if append else os.O_RDONLY
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
-        _lock_descriptor(descriptor, exclusive=exclusive)
-        opened = os.fstat(descriptor)
-        current = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISREG(opened.st_mode) or (
-            opened.st_dev,
-            opened.st_ino,
-        ) != (current.st_dev, current.st_ino):
-            raise OSError("journal identity changed")
-        return descriptor
-    except OSError as exc:
-        if descriptor >= 0:
-            with suppress(OSError):
-                _unlock_descriptor(descriptor)
-            os.close(descriptor)
-        raise ProductionExecutionJournalError(
-            "production_journal_lock_failed",
-            "Production execution journal could not be locked safely",
-        ) from exc
+        try:
+
+            def recheck() -> None:
+                opened = os.fstat(descriptor)
+                current = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISREG(opened.st_mode) or (
+                    opened.st_dev,
+                    opened.st_ino,
+                ) != (current.st_dev, current.st_ino):
+                    raise OSError("journal identity changed")
+
+            yield path, descriptor, recheck
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                cleanup_failed("fd_close")
 
 
-def _close_locked_journal(descriptor: int) -> None:
+def _journal_operation_error(append: bool) -> ProductionExecutionJournalError:
+    if append:
+        return ProductionExecutionJournalError(
+            "production_journal_append_failed",
+            "Production execution journal could not be appended safely",
+        )
+    return ProductionExecutionJournalError(
+        "production_journal_read_failed",
+        "Production execution journal could not be read safely",
+    )
+
+
+@contextmanager
+def _open_locked_journal(
+    path: str | Path, *, exclusive: bool
+) -> Iterator[tuple[Path, int, Callable[[], None], _JournalIO]]:
+    io = _JournalIO()
     try:
-        _unlock_descriptor(descriptor)
-    except OSError as exc:
-        raise ProductionExecutionJournalError(
-            "production_journal_unlock_failed",
-            "Production execution journal lock could not be released safely",
-        ) from exc
-    finally:
-        os.close(descriptor)
+        with _journal_descriptor(
+            path,
+            append=exclusive,
+            max_size=MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES,
+            cleanup_failed=io.cleanup_failures.append,
+        ) as (safe_path, descriptor, recheck):
+            io.stage = "lock"
+            _lock_descriptor(descriptor, exclusive=exclusive)
+            try:
+                io.stage = "post_lock_check"
+                recheck()
+                io.stage = "read"
+                yield safe_path, descriptor, recheck, io
+            finally:
+                try:
+                    _unlock_descriptor(descriptor)
+                except OSError:
+                    io.cleanup_failures.append("unlock")
+    except ProductionExecutionJournalError as primary:
+        # The body already classified the failure. Keep it even when teardown failed.
+        primary._io = io
+        raise
+    except SensitivePathError:
+        if exclusive:
+            error = ProductionExecutionJournalError(
+                "production_journal_append_path_unsafe",
+                "Production execution journal path is unsafe or unavailable",
+            )
+        else:
+            error = _journal_operation_error(False)
+    except OSError:
+        if io.stage in ("acquire", "lock", "post_lock_check", "post_read_check"):
+            error = ProductionExecutionJournalError(
+                "production_journal_lock_failed",
+                "Production execution journal could not be locked safely",
+            )
+        else:
+            error = _journal_operation_error(exclusive)
+    else:
+        if not io.cleanup_failures:
+            return
+        io.stage = io.cleanup_failures[0]
+        if io.stage == "unlock":
+            error = ProductionExecutionJournalError(
+                "production_journal_unlock_failed",
+                "Production execution journal lock could not be released safely",
+            )
+        else:
+            # A failed close prevents safe completion, even if fsync returned.
+            error = _journal_operation_error(exclusive)
+    error._io = io
+    raise error from None
 
 
 def _read_locked_journal(descriptor: int) -> bytes:
@@ -976,28 +1052,28 @@ def _read_locked_journal(descriptor: int) -> bytes:
         if len(raw_bytes) != size or len(raw_bytes) > MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES:
             raise OSError("journal read is incomplete")
         return raw_bytes
-    except OSError as exc:
-        raise ProductionExecutionJournalError(
-            "production_journal_read_failed",
-            "Production execution journal could not be read safely",
-        ) from exc
+    except OSError:
+        raise _journal_operation_error(False) from None
 
 
-def _append_locked_journal_line(descriptor: int, line: str) -> None:
+def _append_locked_journal_line(descriptor: int, line: str, io: _JournalIO) -> None:
+    io.stage = "pre_write"
     content = line.encode("utf-8", errors="strict")
     try:
         opened = os.fstat(descriptor)
         if opened.st_size + len(content) > MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES:
             raise OSError("journal size limit exceeded")
+        io.stage = "write"
+        io.persistence = "write_started"
         written = os.write(descriptor, content)
         if written != len(content):
             raise OSError("short journal write")
+        io.persistence = "write_complete"
+        io.stage = "fsync"
         os.fsync(descriptor)
-    except OSError as exc:
-        raise ProductionExecutionJournalError(
-            "production_journal_append_failed",
-            "Production execution journal could not be appended safely",
-        ) from exc
+        io.persistence = "synced"
+    except OSError:
+        raise _journal_operation_error(True) from None
 
 
 def append_production_execution_journal_file(
@@ -1019,22 +1095,14 @@ def append_production_execution_journal_file(
             "production_journal_append_prefix",
             "Production execution journal append prefix changed",
         )
-    try:
-        safe_path = validate_sensitive_input_path(
-            path,
-            max_size=MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES,
-        )
-    except SensitivePathError as exc:
-        raise ProductionExecutionJournalError(
-            "production_journal_append_path_unsafe",
-            "Production execution journal path is unsafe or unavailable",
-        ) from exc
-    descriptor = _open_locked_journal(safe_path, exclusive=True)
-    try:
-        on_disk = parse_production_execution_journal_file_bytes(
-            _read_locked_journal(descriptor),
-            require_terminal=False,
-        )
+    with _open_locked_journal(path, exclusive=True) as (safe_path, descriptor, recheck, io):
+        raw = _read_locked_journal(descriptor)
+        io.stage = "parse"
+        on_disk = parse_production_execution_journal_file_bytes(raw, require_terminal=False)
+        if sys.platform == "win32":
+            io.stage = "post_read_check"
+            recheck()
+        io.stage = "compare"
         if not hmac.compare_digest(
             on_disk.journal_content_hash,
             previous.journal_content_hash,
@@ -1046,9 +1114,8 @@ def append_production_execution_journal_file(
         _append_locked_journal_line(
             descriptor,
             _render_line(_entry_record_data(updated.entries[-1])),
+            io,
         )
-    finally:
-        _close_locked_journal(descriptor)
     return safe_path
 
 
@@ -1198,11 +1265,11 @@ def parse_production_execution_journal_file_bytes(
         TypeError,
         ValueError,
         ValidationError,
-    ) as exc:
+    ):
         raise ProductionExecutionJournalError(
             "invalid_production_journal_file",
             "Production execution journal file is invalid",
-        ) from exc
+        ) from None
 
 
 def load_production_execution_journal_file(
@@ -1212,24 +1279,16 @@ def load_production_execution_journal_file(
 ) -> ProductionExecutionJournal:
     """Load one repository-external append-only journal without path disclosure."""
 
-    try:
-        safe_path = validate_sensitive_input_path(
-            path,
-            max_size=MAX_PRODUCTION_EXECUTION_JOURNAL_BYTES,
+    with _open_locked_journal(path, exclusive=False) as (_, descriptor, recheck, io):
+        raw = _read_locked_journal(descriptor)
+        io.stage = "parse"
+        result = parse_production_execution_journal_file_bytes(
+            raw, require_terminal=require_terminal
         )
-    except SensitivePathError as exc:
-        raise ProductionExecutionJournalError(
-            "production_journal_read_failed",
-            "Production execution journal could not be read safely",
-        ) from exc
-    descriptor = _open_locked_journal(safe_path, exclusive=False)
-    try:
-        return parse_production_execution_journal_file_bytes(
-            _read_locked_journal(descriptor),
-            require_terminal=require_terminal,
-        )
-    finally:
-        _close_locked_journal(descriptor)
+        if sys.platform == "win32":
+            io.stage = "post_read_check"
+            recheck()
+        return result
 
 
 __all__ = [

@@ -8,8 +8,8 @@ import os
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from tridentine_calendar_google_sync._windows_sensitive_files import (
@@ -112,6 +112,39 @@ def _reject_git_worktree(path: Path) -> None:
         )
 
 
+def _input_location(value: str | Path) -> Path:
+    path = _absolute_local_path(value)
+    _reject_symlink_components(path)
+    _reject_git_worktree(path)
+    return path
+
+
+if sys.platform == "win32":
+    from tridentine_calendar_google_sync._windows_sensitive_files import open_windows_journal
+
+    @contextmanager
+    def _windows_journal(
+        value: str | Path, *, append: bool, max_size: int, cleanup_failed: Callable[[str], None]
+    ) -> Iterator[tuple[Path, int, Callable[[], None]]]:
+        path = _input_location(value)
+        try:
+            with open_windows_journal(
+                path,
+                _PACKAGE_REPOSITORY_ROOT,
+                append=append,
+                max_size=max_size,
+                cleanup_failed=cleanup_failed,
+            ) as (fd, check_binding):
+
+                def recheck() -> None:
+                    check_binding()
+                    _reject_git_worktree(path)
+
+                yield path, fd, recheck
+        except WindowsSensitiveFileError as exc:
+            raise SensitivePathError(exc.code, exc.public_message) from exc
+
+
 def validate_sensitive_input_path(
     value: str | Path,
     *,
@@ -128,9 +161,7 @@ def validate_sensitive_input_path(
         raise ValueError("Windows private and integrity ACL policies are mutually exclusive")
     if windows_require_protected_acl and not (windows_private_acl or windows_integrity_acl):
         raise ValueError("protected Windows ACL validation requires an ACL policy")
-    path = _absolute_local_path(value)
-    _reject_symlink_components(path)
-    _reject_git_worktree(path)
+    path = _input_location(value)
     if os.name == "nt":
         try:
             validate_windows_sensitive_input(

@@ -6,7 +6,11 @@ import ctypes
 import os
 import sys
 import threading
+import traceback
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 from conftest import REPOSITORY_ROOT
@@ -21,6 +25,7 @@ from windows_sensitive_fs_helpers import (
 )
 
 from tridentine_calendar_google_sync import _windows_sensitive_files as windows_files
+from tridentine_calendar_google_sync import production_execution_journal as journal
 from tridentine_calendar_google_sync.sensitive_paths import (
     SensitivePathError,
     atomic_write_integrity_text,
@@ -768,3 +773,280 @@ def test_handle_lifecycle_has_no_net_leak_and_errors_are_redacted(
     assert marker not in rendered
     assert "secret-content-marker" not in rendered
     assert "S-1-" not in rendered
+
+
+type _JournalCase = tuple[Path, partial[object], str]
+
+
+@pytest.fixture(params=["read", "append"])
+def journal_case(safe_root: Path, request: pytest.FixtureRequest) -> _JournalCase:
+    return _journal_case(safe_root, request.param)
+
+
+def _journal_case(safe_root: Path, operation: str) -> _JournalCase:
+    start = datetime(2026, 8, 27, tzinfo=UTC)
+    initial = journal.initialize_production_execution_journal(
+        target_safe_ref="T-123456789abc",
+        run_spec_ref="R-23456789abcd",
+        plan_ref="P-3456789abcde",
+        approval_material_hash="a" * 64,
+        execute_permit_hash="b" * 64,
+        patch_hash="c" * 64,
+        started_at=start,
+    )
+    path = journal.create_production_execution_journal_file(safe_root / "private-probe", initial)
+    if operation == "read":
+        read = partial(journal.load_production_execution_journal_file, path, require_terminal=False)
+        return path, read, "production_journal_read_failed"
+
+    updated = journal.append_production_execution_journal_entry(
+        initial,
+        timestamp=start + timedelta(seconds=1),
+        phase=journal.ProductionExecutionJournalPhase.RUN_START,
+        status=journal.ProductionExecutionJournalEntryStatus.STARTED,
+        api_call_count=0,
+        read_retry_count=0,
+        mutation_attempt_count=0,
+        approval_consumed=False,
+        kill_switch_generation=7,
+        write_token_generation=9,
+    )
+    append = partial(journal.append_production_execution_journal_file, path, initial, updated)
+    return path, append, "production_journal_append_path_unsafe"
+
+
+def _assert_journal_refused(
+    case: _JournalCase, caplog: pytest.LogCaptureFixture, *, code: str | None = None
+) -> None:
+    path, run, unsafe = case
+    with pytest.raises(journal.ProductionExecutionJournalError) as caught:
+        run()
+    assert caught.value.code == (code or unsafe)
+    rendered = f"{caught.value!r} {caught.value} {caplog.text}"
+    rendered += "".join(traceback.format_exception(caught.value))
+    assert not any(value in rendered for value in (path.name, "private-fault", "a" * 64))
+
+
+def test_journal_refuses_incompatible_external_handle(
+    journal_case: _JournalCase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path, _, _ = journal_case
+    before = path.read_bytes()
+    open_by_id = windows_files._OpenFileById
+    failures = []
+
+    def observe(*args):
+        result = open_by_id(*args)
+        if result == windows_files._INVALID_HANDLE_VALUE:
+            error = ctypes.get_last_error()
+            failures.append((error, args[2] & windows_files._DELETE, args[3]))
+            ctypes.set_last_error(error)
+        return result
+
+    blocker = windows_files._create_file(
+        path,
+        access=windows_files._GENERIC_READ,
+        share=0,
+        disposition=windows_files._OPEN_EXISTING,
+        flags=windows_files._FILE_ATTRIBUTE_NORMAL,
+    )
+    assert blocker is not None
+    with blocker, monkeypatch.context() as patch:
+        patch.setattr(windows_files, "_OpenFileById", observe)
+        _assert_journal_refused(journal_case, caplog)
+    assert failures == [(32, 0, windows_files._FILE_SHARE_READ | windows_files._FILE_SHARE_WRITE)]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["transfer", "timeout", None])
+def test_journal_descriptor_has_exactly_one_owner(
+    journal_case: _JournalCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str | None,
+) -> None:
+    import msvcrt
+
+    path, run, _ = journal_case
+    before = path.read_bytes()
+    transfer = msvcrt.open_osfhandle
+    handles: list[int] = []
+    descriptors: list[int] = []
+
+    def take_handle(handle: int, flags: int) -> int:
+        handles.append(handle)
+        if fault == "transfer":
+            raise OSError("private-fault")
+        fd = transfer(handle, flags)
+        descriptors.append(fd)
+        assert msvcrt.get_osfhandle(fd) == handle
+        return fd
+
+    close_handle = Mock(wraps=windows_files._CloseHandle)
+    close_fd = Mock(wraps=os.close)
+    locking = Mock(wraps=msvcrt.locking)
+    if fault == "timeout":
+        locking.side_effect = TimeoutError("private-fault")
+    with monkeypatch.context() as patch:
+        patch.setattr(msvcrt, "open_osfhandle", take_handle)
+        patch.setattr(msvcrt, "locking", locking)
+        patch.setattr(windows_files, "_CloseHandle", close_handle)
+        patch.setattr(os, "close", close_fd)
+        if fault is None:
+            run()
+        else:
+            code = "production_journal_lock_failed" if fault == "timeout" else None
+            _assert_journal_refused(journal_case, caplog, code=code)
+
+    assert len(handles) == 1
+    assert close_handle.call_args_list.count(call(handles[0])) == int(fault == "transfer")
+    if fault == "transfer":
+        assert not descriptors and not locking.called
+    else:
+        (fd,) = descriptors
+        assert close_fd.call_args_list.count(call(fd)) == 1
+        write = run.func is journal.append_production_execution_journal_file
+        mode = msvcrt.LK_LOCK if write else msvcrt.LK_RLCK
+        expected = [call(fd, mode, 1)]
+        if fault is None:
+            expected.append(call(fd, msvcrt.LK_UNLCK, 1))
+        assert locking.call_args_list == expected
+    if fault is not None:
+        assert path.read_bytes() == before
+    # A leaked handle would prevent this exclusive reopen.
+    reopened = windows_files._open_regular_file(path, write=True, missing_ok=False)
+    assert reopened is not None
+    reopened.close()
+
+
+@pytest.mark.parametrize("after", ["_lock_descriptor", "_read_locked_journal"])
+def test_journal_rechecks_file_id_while_locked(
+    journal_case: _JournalCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    after: str,
+) -> None:
+    path, _, _ = journal_case
+    before = path.read_bytes()
+    checkpoint = Mock(wraps=getattr(journal, after))
+    read = Mock(wraps=journal._read_locked_journal)
+    parse = Mock(wraps=journal.parse_production_execution_journal_file_bytes)
+    write = Mock(wraps=os.write)
+    observations = []
+    lookup = windows_files._directory_child_file_id
+    changed = False
+
+    def changed_id(parent: int, name: str, *, missing_ok: bool) -> int | None:
+        nonlocal changed
+        value = lookup(parent, name, missing_ok=missing_ok)
+        if checkpoint.called and name == path.name and value is not None:
+            changed = True
+            observations.append((read.call_count, parse.call_count, write.call_count))
+            return value ^ 1
+        return value
+
+    with monkeypatch.context() as patch:
+        if after == "_lock_descriptor":
+            patch.setattr(journal, after, checkpoint)
+        else:
+            checkpoint = read
+        patch.setattr(journal, "_read_locked_journal", read)
+        patch.setattr(journal, "parse_production_execution_journal_file_bytes", parse)
+        patch.setattr(os, "write", write)
+        patch.setattr(windows_files, "_directory_child_file_id", changed_id)
+        _assert_journal_refused(journal_case, caplog)
+    assert changed
+    expected_reads = int(after == "_read_locked_journal")
+    assert observations == [(expected_reads, expected_reads, 0)]
+    assert read.call_count == parse.call_count == expected_reads
+    write.assert_not_called()
+    assert path.read_bytes() == before
+    actual = journal.load_production_execution_journal_file(path, require_terminal=False)
+    assert actual.entries == ()
+
+
+@pytest.mark.parametrize(
+    ("primary", "cleanup"),
+    [
+        (None, ("unlock",)),
+        (None, ("fd_close",)),
+        (None, ("parent_close",)),
+        (None, ("unlock", "fd_close", "parent_close")),
+        ("read", ("unlock", "fd_close", "parent_close")),
+        ("write", ("fd_close", "parent_close")),
+        ("fsync", ("unlock", "parent_close")),
+        ("compare", ("parent_close",)),
+    ],
+)
+def test_journal_cleanup_preserves_progress(
+    safe_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    primary: str | None,
+    cleanup: tuple[str, ...],
+) -> None:
+    # A visible entry after an error must never turn into a successful return.
+    path, run, _ = _journal_case(safe_root, "append")
+    previous = path.read_bytes()
+    if primary == "compare":
+        run()
+    close_fd = os.close
+    release = journal._unlock_descriptor
+    close_parents = windows_files._close_handles
+    calls: list[str] = []
+
+    def finish(name, func, arg):
+        calls.append(name)
+        func(arg)
+        if name in cleanup:
+            if name == "parent_close":
+                raise windows_files.WindowsSensitiveFileError(
+                    "sensitive_handle_close_failed", "private-cleanup"
+                )
+            raise OSError("private-cleanup")
+
+    write = Mock(wraps=os.write)
+    sync = Mock(wraps=os.fsync)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_unlock_descriptor", lambda fd: finish("unlock", release, fd))
+        patch.setattr(os, "close", lambda fd: finish("fd_close", close_fd, fd))
+        patch.setattr(
+            windows_files, "_close_handles", lambda hs: finish("parent_close", close_parents, hs)
+        )
+        patch.setattr(os, "write", write)
+        patch.setattr(os, "fsync", sync)
+        if primary == "read":
+            patch.setattr(os, "read", Mock(side_effect=OSError("private-primary")))
+        elif primary in ("write", "fsync"):
+            (write if primary == "write" else sync).side_effect = OSError("private-primary")
+        with pytest.raises(journal.ProductionExecutionJournalError) as caught:
+            run()
+    assert calls == ["unlock", "fd_close", "parent_close"]
+    attempted = primary not in ("read", "compare")
+    assert write.call_count == int(attempted)
+    assert sync.call_count == int(attempted and primary != "write")
+    io = caught.value._io
+    assert io is not None and io.stage == (primary or cleanup[0])
+    assert io.cleanup_failures == list(cleanup)
+    assert (
+        io.persistence
+        == {
+            None: "synced",
+            "read": "not_started",
+            "compare": "not_started",
+            "write": "write_started",
+            "fsync": "write_complete",
+        }[primary]
+    )
+    assert caught.value.code == {
+        "read": "production_journal_read_failed",
+        "compare": "production_journal_stale_append",
+        "unlock": "production_journal_unlock_failed",
+    }.get(io.stage, "production_journal_append_failed")
+    rendered = "".join(traceback.format_exception(caught.value)) + caplog.text
+    assert all(value not in rendered for value in ("private-primary", "private-cleanup", path.name))
+    loaded = journal.load_production_execution_journal_file(path, require_terminal=False)
+    if primary in ("read", "write"):
+        assert not loaded.entries and path.read_bytes() == previous
+    else:
+        assert len(loaded.entries) == 1
