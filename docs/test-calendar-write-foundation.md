@@ -334,9 +334,10 @@ A completed 2xx reply can also take precedence over an ordinary close
 error. The connection must have claimed and started this import or patch
 and returned the response after reading and decompressing the body. The
 standard SDK JSON processor must receive that same response and body
-with the original status. The SDK call must return the very same plain
-dictionary with string keys that the processor produced. A callback that
-changes a refusal to an apparent success cannot establish this evidence.
+with the original status. For a normal SDK return, the result must be the
+very same plain dictionary with string keys that the processor produced.
+A callback that changes a refusal to an apparent success cannot establish
+this evidence.
 Status or reason attributes on the close error cannot turn a confirmed
 dictionary return into a rejection or a recovery lookup.
 
@@ -348,8 +349,17 @@ dictionary. An Update reads the planned ID even for a 204. A failed
 read-back stops verification. Neither path starts uncertain-outcome
 reconciliation or resends the mutation.
 
-This protection does not cover UTF-8 decoding failures, malformed JSON
-returned as text, other unusable SDK returns or custom processors.
+If the standard SDK instead fails to decode that same body as UTF-8,
+the original decoding exception must propagate out of execute and still
+be active at close. An ordinary close error, even another decoding error
+or one carrying a status or reason, then leaves the existing
+invalid_response classification intact. The runner reconciles by UID
+for Add or by the planned ID for Update without resending the change.
+A failure from a callback, another request or a substituted exception
+cannot establish this protection. A 204 bypasses decoding.
+
+Cleanup protection does not extend to malformed JSON returned as text,
+other unusable SDK returns or custom processors.
 An ordinary close error other than `OSError` can still replace those
 outcomes and affect their classification. The existing rules for send
 and header failures, timeouts, connection resets and 5xx replies remain

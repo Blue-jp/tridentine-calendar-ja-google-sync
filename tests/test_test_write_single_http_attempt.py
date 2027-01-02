@@ -37,6 +37,7 @@ from tridentine_calendar_google_sync.google_optional import load_google_optional
 from tridentine_calendar_google_sync.google_test_write_client import (
     GoogleTestCalendarWriteClient,
     _MutationDeliveryUnknown,
+    _MutationResponseDecodeError,
     build_test_calendar_write_client,
 )
 from tridentine_calendar_google_sync.google_test_write_client import (
@@ -3146,8 +3147,294 @@ def test_close_does_not_extend_recovery(tmp_path, monkeypatch, kind):
         assert observed == [str(status).encode()] and wire.sdk_errors == ["_InterruptedSend"]
     if kind == "204":
         _assert_mapping_missing_id(tmp_path, wire, result)
+    elif kind == "decode":
+        # The matching event was produced by the other writer.
+        wire.check(result)
+        _assert_decode_lookup(tmp_path, wire, result)
     else:
         _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+def _decode_exchange(
+    tmp_path, monkeypatch, operation, status=200, outcome="applied", *, gzip_body=False
+):
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status, outcome)
+
+    def reply():
+        service.mutate()
+        data = bytes((255, 254))
+        if gzip_body:
+            return _reply(
+                status, headers="Content-Encoding: gzip\r\n", data=gzip.compress(data, mtime=0)
+            )
+        return _reply(status, data=data)
+
+    wire.mutate = reply
+    return wire, service
+
+
+def _assert_decode_lookup(tmp_path, wire, result, *, reason=None):
+    patch = wire.method == "PATCH"
+    operation = "events.patch" if patch else "events.import"
+    assert type(wire.last_error) is _MutationResponseDecodeError
+    assert wire.classified == [(None, "invalid_response", False, 1, operation)]
+    assert wire.sdk_errors == ["UnicodeDecodeError"]
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert wire.counts["dispatch"] == wire.counts["execute"] == wire.counts["sdk_transport"] == 1
+    assert wire.reconnects == wire.auth == wire.refreshes == 0
+    assert all(req.postproc is original for req, original in wire.requests)
+    expected = ["list", "get", "patch", "get"] if patch else ["list", "import", "uid"]
+    assert wire.order == expected and wire.final_get == 1
+    assert result.api_call_count == wire.reads + 1 == len(expected)
+    assert result.mutation_attempt_count == 1 and result.mutation_retry_count == 0
+    assert result.read_retry_count == 0 and result.schema_version == "1.0"
+    recovered = reason is None
+    assert (
+        result.success is result.read_back_verified is result.recovered_after_uncertain is recovered
+    )
+    assert result.stopped is not recovered
+    assert result.safe_findings == (() if recovered else (reason,))
+    assert result.state.value == ("succeeded" if recovered else "uncertain")
+    assert result.journal.state.value == ("completed" if recovered else "uncertain")
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in result.journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "uncertain", "write_outcome_uncertain"),
+        ("uncertain_check", "recovered" if recovered else "uncertain", reason),
+    ]
+    assert wire.last_error.__cause__ is None
+    assert _PRIVATE not in "".join(traceback.format_exception(wire.last_error))
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("operation", "status"), [("add", 201), ("bootstrap", 200), ("update", 200)]
+)
+@pytest.mark.parametrize("failure", [None, OSError, RuntimeError])
+def test_decode_close_recovery(tmp_path, monkeypatch, operation, status, failure):
+    wire, service = _decode_exchange(tmp_path, monkeypatch, operation, status)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and service.applied == 1
+    wire.check(result)
+    _assert_detached(wire.last_error)
+    _assert_decode_lookup(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+def test_decode_close_after_gzip(tmp_path, monkeypatch, failure):
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap", gzip_body=True)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and not wire.body_errors
+    wire.check(result)
+    _assert_decode_lookup(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize("attribute", [400, 503, "reason", "decode"])
+def test_decode_close_attributes(tmp_path, monkeypatch, attribute):
+    class CloseError(RuntimeError):
+        status_code = attribute if isinstance(attribute, int) else None
+        error_details = [{"reason": "backendError"}] if attribute == "reason" else []
+
+    def failure(message):
+        if attribute == "decode":
+            return UnicodeDecodeError("utf-8", bytes((255, 254)), 0, 1, message)
+        return CloseError(message)
+
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    wire.check(result)
+    _assert_detached(wire.last_error)
+    _assert_decode_lookup(tmp_path, wire, result)
+
+
+def test_decode_close_inside_handler(tmp_path, monkeypatch):
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    try:
+        raise LookupError("caller")
+    except LookupError as outer:
+        result = wire.execute()
+        assert wire.last_error.__context__ is None or wire.last_error.__context__ is outer
+    assert calls == ["MutationHttp"]
+    wire.check(result)
+    _assert_decode_lookup(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize(
+    ("operation", "outcome"),
+    [
+        ("add", "unchanged"),
+        ("bootstrap", "applied-and-other"),
+        ("add", "missing-id"),
+        ("bootstrap", "missing-etag"),
+        ("add", "mismatch"),
+        ("update", "mismatch"),
+        ("update", "wrong-id"),
+        ("update", "read-failed"),
+    ],
+)
+def test_decode_close_uncertain(tmp_path, monkeypatch, operation, outcome):
+    wire, service = _decode_exchange(tmp_path, monkeypatch, operation, outcome=outcome)
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and service.applied == int(outcome != "unchanged")
+    wire.check(result)
+    reason = "duplicate_identity" if outcome == "applied-and-other" else "write_outcome_uncertain"
+    _assert_decode_lookup(tmp_path, wire, result, reason=reason)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_decode_close_interrupt(tmp_path, monkeypatch, interrupt):
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, interrupt)
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert calls == ["MutationHttp"] and wire.sdk_errors == ["UnicodeDecodeError"]
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert wire.order == ["list", "import"] and wire.final_get == 0
+    assert all(req.postproc is original for req, original in wire.requests)
+
+
+@pytest.mark.parametrize("stage", ["before", "detached", "socket"])
+def test_decode_close_release(tmp_path, monkeypatch, stage):
+    import httplib2
+
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = []
+    close = httplib2.Http.close
+    release = _Socket.close
+
+    def stop(sock):
+        if sock not in wire.mutation_sockets:
+            return release(sock)
+        assert not calls[0]().connections and sock.connection.sock is None
+        if stage == "socket":
+            release(sock)
+        raise RuntimeError(_PRIVATE)
+
+    def cleanup(http):
+        assert type(http).__name__ == "MutationHttp"
+        calls.append(weakref.ref(http))
+        if stage == "before":
+            assert len(http.connections) == 1
+            raise RuntimeError(_PRIVATE)
+        close(http)
+        pytest.fail("Expected an interrupted release")
+
+    monkeypatch.setattr(_Socket, "close", stop)
+    monkeypatch.setattr(httplib2.Http, "close", cleanup)
+    result = wire.execute()
+    assert len(calls) == 1
+    sock = wire.mutation_sockets[0]
+    assert sock.closed is (stage == "socket")
+    assert (sock.connection.sock is None) is (stage != "before")
+    _assert_detached(wire.last_error)
+    _assert_decode_lookup(tmp_path, wire, result)
+    gc.collect()
+    assert calls[0]() is None
+
+
+@pytest.mark.parametrize("kind", ["response", "body", "status"])
+@pytest.mark.parametrize("failure", [None, RuntimeError])
+def test_decode_close_requires_current_reply(tmp_path, monkeypatch, kind, failure):
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    request = AuthorizedHttp.request
+    changed = []
+
+    def substitute(http, uri, method="GET", **kwargs):
+        response, content = request(http, uri, method, **kwargs)
+        if method == wire.method:
+            if kind == "response":
+                response = httplib2.Response({"status": "200"})
+                changed.append(kind)
+            if kind == "body":
+                copy = memoryview(content).tobytes()
+                assert copy == content and copy is not content
+                content = copy
+                changed.append(kind)
+        return response, content
+
+    def alter(response):
+        assert response.status == 200
+        response.status = 201
+        changed.append(kind)
+
+    if kind == "status":
+        wire.callback = alter
+    monkeypatch.setattr(AuthorizedHttp, "request", substitute)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and changed == [kind]
+    assert wire.sdk_errors == ["UnicodeDecodeError"]
+    if failure is None:
+        wire.check(result)
+        _assert_decode_lookup(tmp_path, wire, result)
+    else:
+        _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize("kind", ["callback", "processor", "previous", "replace"])
+def test_decode_close_rejects_unrelated_error(tmp_path, monkeypatch, kind):
+    import httplib2
+    from googleapiclient.http import HttpRequest
+    from googleapiclient.model import JsonModel
+
+    wire, _ = _decode_exchange(tmp_path, monkeypatch, "bootstrap")
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    injected = []
+
+    def unrelated(*args):
+        injected.append(kind)
+        raise UnicodeDecodeError("utf-8", bytes((255, 254)), 0, 1, _PRIVATE)
+
+    if kind == "callback":
+        wire.callback = unrelated
+    elif kind == "processor":
+        create = HttpRequest.__init__
+
+        def substitute(req, *args, **kwargs):
+            create(req, *args, **kwargs)
+            if req.method == wire.method:
+                req.postproc = unrelated
+                wire.requests[-1] = req, unrelated
+
+        monkeypatch.setattr(HttpRequest, "__init__", substitute)
+    elif kind == "previous":
+        mock = SimpleNamespace(
+            request=lambda *a, **kw: (httplib2.Response({"status": "200"}), bytes((255, 254)))
+        )
+        other = HttpRequest(
+            mock, JsonModel().response, "https://example.invalid/", methodId="other"
+        )
+        with pytest.raises(UnicodeDecodeError) as earlier:
+            other.execute(num_retries=0)
+        wire.order.clear()
+
+        def replay(response):
+            injected.append(kind)
+            raise earlier.value
+
+        wire.callback = replay
+    else:
+        execute = HttpRequest.execute
+
+        def replace(req, *args, **kwargs):
+            try:
+                return execute(req, *args, **kwargs)
+            except UnicodeDecodeError:
+                unrelated()
+
+        monkeypatch.setattr(HttpRequest, "execute", replace)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and injected == [kind]
+    assert wire.sdk_errors == ["UnicodeDecodeError"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
 
 
 @pytest.mark.parametrize(
