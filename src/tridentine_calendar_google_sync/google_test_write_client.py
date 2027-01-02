@@ -21,7 +21,7 @@ from http.client import (
     LineTooLong,
     ResponseNotReady,
 )
-from types import CodeType, MethodType
+from types import CodeType, FunctionType, MethodType
 from typing import Any, Protocol, TypeGuard, cast
 
 from tridentine_calendar_google_sync.google_errors import (
@@ -395,6 +395,7 @@ class _MappingEvidence:
     reply: tuple[Any, bytes, int] | None = None
     candidate: object | None = None
     returned = False
+    list_returned = False
     decode_error: UnicodeDecodeError | None = None
 
     def matches(self, response: Any, content: bytes) -> bool:
@@ -411,6 +412,8 @@ class _MappingEvidence:
         )
 
     def confirm(self, value: object) -> None:
+        # An identical list protects classification only. Never inspect its contents.
+        self.list_returned = type(value) is list and value is self.candidate
         # Only inspect a plain JSON dict. Leave custom mappings and their
         # potentially stateful iterators to the existing shape check.
         self.returned = (
@@ -733,6 +736,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     and not preserve
                     and not preserve_decode
                     and not mapping.returned
+                    and not mapping.list_returned
                 ):
                     raise
 
@@ -770,19 +774,50 @@ def _sdk_json_decoder(request: Any) -> CodeType | None:
     return None
 
 
+def _standard_list_processor(process: Any, decoder: CodeType | None) -> bool:
+    """Require the SDK's original JSON methods, including the decoder used on this call."""
+    if type(process) is not MethodType or decoder is None:
+        return False
+    model = process.__self__
+    methods = vars(type(model))
+    deserialize = methods.get("deserialize")
+    sdk = sys.modules.get("googleapiclient.model")
+    return (
+        sdk is not None
+        and type(model) is vars(sdk).get("JsonModel")
+        and "deserialize" not in vars(model)
+        and type(deserialize) is FunctionType
+        and deserialize.__globals__ is vars(sdk)
+        and deserialize.__code__ is decoder
+        and decoder.co_qualname == "JsonModel.deserialize"
+        and type(process.__func__) is FunctionType
+        and process.__func__.__globals__ is vars(sdk)
+        and process.__func__.__code__.co_qualname == "BaseModel.response"
+    )
+
+
 def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
     """Return the SDK value and whether this request's successful body failed UTF-8 decoding."""
     decoder = _sdk_json_decoder(request)
     observed: UnicodeDecodeError | None = None
     bound_decode = False
     mapping: _MappingEvidence | None = None
+    process_calls = 0
 
     # SDK callbacks also run for HTTP errors. Bind the evidence to the original
     # JSON processor, its actual failing function, and the exception leaving execute.
     def process_response(response: Any, content: bytes) -> object:
-        nonlocal observed, bound_decode
+        nonlocal observed, bound_decode, process_calls
+        process_calls += 1
         bound_decode = False
         current = mapping is not None and mapping.matches(response, content)
+        list_source = (
+            current
+            and response.status != 204
+            and process_calls == 1
+            and request.postproc is processor_ref()
+            and _standard_list_processor(process, decoder)
+        )
         try:
             value = process(response, content)
         except UnicodeDecodeError as exc:
@@ -820,10 +855,20 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
             and "deserialize" not in vars(process.__self__)
         ):
             mapping.candidate = value
+        elif (
+            type(value) is list
+            and list_source
+            and mapping is not None
+            and process_calls == 1
+            and _standard_list_processor(process, decoder)
+        ):
+            # Reentrant or repeated processing invalidates the first candidate.
+            mapping.candidate = value
         return value
 
     if decoder is not None:
         process = request.postproc
+        processor_ref = weakref.ref(process_response)
     try:
         if decoder is not None:
             request.postproc = process_response

@@ -334,8 +334,8 @@ A completed 2xx reply can also take precedence over an ordinary close
 error. The connection must have claimed and started this import or patch
 and returned the response after reading and decompressing the body. The
 standard SDK JSON processor must receive that same response and body
-with the original status. For a normal SDK return, the result must be the
-very same plain dictionary with string keys that the processor produced.
+with the original status. For dictionary protection, the SDK must return
+the same plain dictionary with string keys that the processor produced.
 A callback that changes a refusal to an apparent success cannot establish
 this evidence.
 Status or reason attributes on the close error cannot turn a confirmed
@@ -358,8 +358,25 @@ for Add or by the planned ID for Update without resending the change.
 A failure from a callback, another request or a substituted exception
 cannot establish this protection. A 204 bypasses decoding.
 
-Cleanup protection does not extend to malformed JSON returned as text,
-other unusable SDK returns or custom processors.
+A completed 2xx response other than 204 has one more protected outcome.
+The standard SDK JSON processor must receive the original response,
+status and decompressed bytes for this mutation, run once and return
+a built-in list (including an empty list). The caller must receive that
+exact list from a normal execute return. A copy, a list subclass or a
+substituted processor does not qualify. This assumes the standard SDK
+path and wrappers that forward the result unchanged. Identity checks
+cannot detect arbitrary in-place edits. No list contents are used.
+
+Unlike a dictionary acknowledgement or a UTF-8 exception, this is an
+unusable normal return. An ordinary close error leaves it available to
+the existing response check, which reports invalid_response. The runner
+checks the UID for Add or the planned ID for Update without resending
+the mutation. A match establishes the observed state only. Another
+writer may have produced it. Preserving the outcome does not guarantee
+that close released all resources.
+
+This additional protection excludes None, strings (including malformed
+JSON returned as text), other scalars and custom processors.
 An ordinary close error other than `OSError` can still replace those
 outcomes and affect their classification. The existing rules for send
 and header failures, timeouts, connection resets and 5xx replies remain
