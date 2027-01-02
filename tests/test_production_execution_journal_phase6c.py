@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import errno
 import json
 import multiprocessing
 import os
+import sys
+import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -81,8 +84,8 @@ def _concurrent_append_worker(
 def _crash_with_journal_lock(path: str) -> None:
     import tridentine_calendar_google_sync.production_execution_journal as module
 
-    module._open_locked_journal(Path(path), exclusive=True)
-    os._exit(0)
+    with module._open_locked_journal(Path(path), exclusive=True):
+        os._exit(0)
 
 
 def _initial() -> ProductionExecutionJournal:
@@ -318,6 +321,167 @@ def test_cross_process_mutation_intent_has_one_patch_winner_and_one_stale_loser(
     assert load_production_execution_journal_file(path, require_terminal=False) == updated
 
 
+def _journal_contender(
+    path: Path,
+    previous: ProductionExecutionJournal,
+    updated: ProductionExecutionJournal,
+    operation: str,
+    stage: str,
+    ready: Any,
+    resume: Any,
+    results: Any,
+) -> None:
+    if stage == "ready":
+        ready.set()
+        _concurrent_append_worker(str(path), previous, updated, resume, results)
+        return
+
+    import tridentine_calendar_google_sync.production_execution_journal as module
+
+    acquire = module._lock_descriptor
+    release = module._unlock_descriptor
+    follower = stage in {"finish", "probe"}
+    reached = False
+
+    def pause() -> None:
+        nonlocal reached
+        reached = True
+        ready.set()
+        assert resume.wait(timeout=15)
+
+    def lock(fd: int, *, exclusive: bool) -> None:
+        nonlocal reached
+        assert exclusive == (operation == "W")
+        if stage == "before_lock":
+            pause()
+        if stage == "probe" and sys.platform == "win32":
+            # Establish contention on the same byte before allowing the holder
+            # to release it. LK_NBRLCK, like LK_NBLCK, is exclusive on Windows.
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            mode = msvcrt.LK_NBLCK if exclusive else msvcrt.LK_NBRLCK
+            with pytest.raises(OSError) as blocked:
+                msvcrt.locking(fd, mode, 1)
+            assert blocked.value.errno in {errno.EACCES, errno.EDEADLK}
+            reached = True
+            resume.set()
+        acquire(fd, exclusive=exclusive)
+        if stage == "locked":
+            pause()
+
+    def unlock(fd: int) -> None:
+        release(fd)
+        if stage == "after_unlock":
+            pause()
+
+    if follower:
+        assert ready.wait(timeout=15)
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(module, "_lock_descriptor", lock)
+            patch.setattr(module, "_unlock_descriptor", unlock)
+            try:
+                if operation == "W":
+                    append_production_execution_journal_file(path, previous, updated)
+                    code = "success"
+                else:
+                    journal = load_production_execution_journal_file(path, require_terminal=False)
+                    assert journal in (previous, updated)
+                    code = "read_before" if journal == previous else "read_after"
+            except JournalError as exc:
+                code = exc.code
+            results.put((code, code == "success", reached or stage == "finish"))
+    finally:
+        if follower:
+            resume.set()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows journal sharing and byte locks")
+@pytest.mark.parametrize(
+    ("stage", "operations", "expected"),
+    [
+        pytest.param("ready", "WW", ("success", "stale"), id="ready"),
+        pytest.param("before_lock", "WW", ("stale", "success"), id="before_lock"),
+        pytest.param("locked", "WW", ("success", "stale"), id="locked"),
+        pytest.param("after_unlock", "WW", ("success", "stale"), id="after_unlock"),
+        pytest.param("locked", "RW", ("read_before", "success"), id="reader_writer"),
+        pytest.param("locked", "WR", ("success", "read_after"), id="writer_reader"),
+        pytest.param("locked", "RR", ("read_before", "read_before"), id="reader_reader"),
+    ],
+)
+def test_windows_journal_contenders(
+    tmp_path: Path, stage: str, operations: str, expected: tuple[str, str]
+) -> None:
+    path = tmp_path / "journal.ndjson"
+    previous = _initial()
+    create_production_execution_journal_file(path, previous)
+    for second, step in enumerate(_success_steps()[:8], start=1):
+        current = _append_step(previous, step, second=second)
+        append_production_execution_journal_file(path, previous, current)
+        previous = current
+    updated = _append_step(previous, _success_steps()[8], second=9)
+    assert updated.entries[-1].phase is Phase.MUTATION_INTENT
+    writes = int("W" in operations)
+    final = updated if writes else previous
+    expected_bytes = path.read_bytes()
+    if writes:
+        record = updated.entries[-1].model_dump(mode="json")
+        record["record_type"] = "production-execution-journal-entry-v1"
+        line = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        expected_bytes += (line + "\n").encode("utf-8")
+
+    context = multiprocessing.get_context("spawn")
+    ready = (context.Event(), context.Event())
+    resume = context.Event()
+    queues = (context.Queue(), context.Queue())
+    peer = {"ready": "ready", "locked": "probe"}.get(stage, "finish")
+    workers = []
+    try:
+        for i, point in enumerate((stage, peer)):
+            signal = ready[i] if stage == "ready" else ready[0]
+            worker = context.Process(
+                target=_journal_contender,
+                args=(path, previous, updated, operations[i], point, signal, resume, queues[i]),
+            )
+            worker.start()
+            workers.append(worker)
+        if stage == "ready":
+            assert all(event.wait(timeout=15) for event in ready)
+            resume.set()
+        for worker in workers:
+            worker.join(timeout=25)
+        assert all(worker.exitcode == 0 for worker in workers)
+        results = [q.get(timeout=5) for q in queues]
+    finally:
+        resume.set()
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+            worker.close()
+        for q in queues:
+            q.close()
+
+    # Check durable state and continuation independently of the refusal code.
+    permitted = sum(result[1] for result in results)
+    raw = path.read_bytes()
+    loaded = load_production_execution_journal_file(path, require_terminal=False)
+    verify_production_execution_journal(loaded, require_terminal=False)
+    assert loaded == final and raw == expected_bytes
+    assert len(loaded.entries) == 8 + writes
+    assert sum(e.phase is Phase.MUTATION_INTENT for e in loaded.entries) == writes
+    assert permitted == writes
+    codes = [result[0] for result in results]
+    assert codes.count("success") == writes
+    wanted = ["production_journal_stale_append" if c == "stale" else c for c in expected]
+    if stage == "ready":
+        assert sorted(codes) == sorted(wanted)
+    else:
+        assert codes == wanted
+        assert all(result[2] for result in results)
+
+
 def test_crashed_process_lock_leaves_no_stale_lock_or_append_bypass(tmp_path: Path) -> None:
     path = tmp_path / "journal.ndjson"
     previous = _initial()
@@ -332,6 +496,137 @@ def test_crashed_process_lock_leaves_no_stale_lock_or_append_bypass(tmp_path: Pa
     append_production_execution_journal_file(path, previous, updated)
     assert load_production_execution_journal_file(path, require_terminal=False) == updated
     assert tuple(item.name for item in tmp_path.iterdir()) == ("journal.ndjson",)
+
+
+@pytest.mark.parametrize("operation", ["create", "read", "append", "malformed"])
+def test_journal_does_not_render_private_error_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    path = tmp_path / "journal.ndjson"
+    before = _initial()
+    after = _append_step(before, _success_steps()[0], second=1)
+    marker = "synthetic-private-marker"
+
+    def unavailable(_: Path) -> bool:
+        raise OSError(marker)
+
+    with monkeypatch.context() as patch:
+        if operation != "malformed":
+            patch.setattr(Path, "is_symlink", unavailable)
+        else:
+            create_production_execution_journal_file(path, before)
+            header = json.loads(path.read_bytes())
+            header["started_at"] = marker
+            path.write_bytes((json.dumps(header) + "\n").encode())
+        with pytest.raises(JournalError) as caught:
+            if operation == "create":
+                create_production_execution_journal_file(path, before)
+            elif operation == "append":
+                append_production_execution_journal_file(path, before, after)
+            else:
+                load_production_execution_journal_file(path, require_terminal=False)
+    assert (
+        caught.value.code
+        == {
+            "create": "production_journal_create_failed",
+            "read": "production_journal_read_failed",
+            "append": "production_journal_append_path_unsafe",
+            "malformed": "invalid_production_journal_file",
+        }[operation]
+    )
+    assert marker not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("unlock_fails", [False, True])
+def test_identity_check_failure_is_not_an_unlock_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlock_fails: bool
+) -> None:
+    import tridentine_calendar_google_sync.production_execution_journal as module
+
+    path = tmp_path / "journal.ndjson"
+    previous = _initial()
+    create_production_execution_journal_file(path, previous)
+    before = path.read_bytes()
+    updated = _append_step(previous, _success_steps()[0], second=1)
+    unlocked = []
+    release = module._unlock_descriptor
+
+    def unlock(fd: int) -> None:
+        release(fd)
+        unlocked.append(fd)
+        if unlock_fails:
+            raise OSError("private-cleanup")
+
+    def fail(_: int) -> int:
+        raise OSError("private-identity")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_unlock_descriptor", unlock)
+        if sys.platform == "win32":
+            import msvcrt
+
+            patch.setattr(msvcrt, "get_osfhandle", fail)
+        else:
+            patch.setattr(os, "fstat", fail)
+        with pytest.raises(JournalError) as caught:
+            append_production_execution_journal_file(path, previous, updated)
+    assert caught.value.code == "production_journal_lock_failed"
+    io = caught.value._io
+    assert io is not None and io.stage == "post_lock_check" and io.persistence == "not_started"
+    assert io.cleanup_failures == (["unlock"] if unlock_fails else [])
+    assert len(unlocked) == 1 and path.read_bytes() == before
+    assert "private-" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("fault", ["short", "write", "fsync"])
+def test_journal_persistence_failure_never_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    path = tmp_path / "journal.ndjson"
+    previous = _initial()
+    create_production_execution_journal_file(path, previous)
+    updated = _append_step(previous, _success_steps()[0], second=1)
+    prefix = path.read_bytes()
+    calls: list[str] = []
+    attempted: list[bytes] = []
+    write = os.write
+
+    def write_once(fd: int, data: bytes) -> int:
+        calls.append("write")
+        attempted.append(data)
+        if fault == "write":
+            raise OSError("private-fault")
+        return write(fd, data[:-1] if fault == "short" else data)
+
+    def fail_sync(fd: int) -> None:
+        calls.append("fsync")
+        raise OSError("private-fault")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", write_once)
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(JournalError) as caught:
+            append_production_execution_journal_file(path, previous, updated)
+    assert caught.value.code == "production_journal_append_failed"
+    assert "private-fault" not in "".join(traceback.format_exception(caught.value))
+    assert calls == (["write", "fsync"] if fault == "fsync" else ["write"])
+    io = caught.value._io
+    assert io is not None and not io.cleanup_failures
+    assert io.stage == ("fsync" if fault == "fsync" else "write")
+    assert io.persistence == ("write_complete" if fault == "fsync" else "write_started")
+    data = path.read_bytes()
+    assert data.startswith(prefix)
+    if fault == "short":
+        (line,) = attempted
+        assert line.endswith(b"\n") and not data.endswith(b"\n")
+        assert len(data) > len(prefix) and data == prefix + line[:-1]
+        with pytest.raises(JournalError) as truncated:
+            load_production_execution_journal_file(path, require_terminal=False)
+        assert truncated.value.code == "production_journal_truncated"
+    else:
+        # A failed flush can leave bytes visible; that never authorizes continuation.
+        expected = updated if fault == "fsync" else previous
+        assert load_production_execution_journal_file(path, require_terminal=False) == expected
 
 
 def test_append_failure_after_durable_mutation_intent_never_forges_terminal_state(

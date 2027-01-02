@@ -18,7 +18,7 @@ import hmac
 import ntpath
 import secrets
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
@@ -46,6 +46,8 @@ class WindowsSensitivePathIdentity:
 
 
 if sys.platform == "win32":
+    import msvcrt
+    import os
     from ctypes import wintypes
 
     # Access, sharing, creation, attributes, and file-information classes.
@@ -316,6 +318,16 @@ if sys.platform == "win32":
 
         def __init__(self, value: int) -> None:
             self.value: int | None = value
+            self.journal_close_failed: Callable[[], None] | None = None
+
+        def close_for_cleanup(self) -> None:
+            # Only Journal acquisitions report a secondary failure to their caller.
+            try:
+                self.close()
+            except (OSError, WindowsSensitiveFileError):
+                if self.journal_close_failed is None:
+                    raise
+                self.journal_close_failed()
 
         def close(self) -> None:
             value = self.value
@@ -796,6 +808,7 @@ if sys.platform == "win32":
         path: Path,
         *,
         parent: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         # Root/trust-anchor open.  Child components are opened by file ID from
         # their already-verified parent handle below.
@@ -811,10 +824,11 @@ if sys.platform == "win32":
         )
         if handle is None or handle.value is None:
             _fail("sensitive_path_unavailable", "sensitive path is unavailable")
+        handle.journal_close_failed = journal_close_failed
         try:
             _verify_directory(handle.value, path)
         except BaseException:
-            handle.close()
+            handle.close_for_cleanup()
             raise
         return handle
 
@@ -921,6 +935,7 @@ if sys.platform == "win32":
         access: int,
         share: int,
         flags: int,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         """Open the enumerated object, not a later replacement of its path name."""
 
@@ -941,6 +956,7 @@ if sys.platform == "win32":
         owned = _OwnedHandle(int(handle))
         if owned.value is None:
             _fail("sensitive_path_unavailable", "sensitive path is unavailable")
+        owned.journal_close_failed = journal_close_failed
         try:
             attributes = _attributes(owned.value)
             if not attributes.FileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
@@ -952,7 +968,7 @@ if sys.platform == "win32":
                     )
             _verify_handle_path(owned.value, expected_path)
         except BaseException:
-            owned.close()
+            owned.close_for_cleanup()
             raise
         return owned
 
@@ -961,6 +977,7 @@ if sys.platform == "win32":
         path: Path,
         *,
         parent: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         file_id = _directory_child_file_id(parent_handle, path.name, missing_ok=False)
         if file_id is None:
@@ -975,13 +992,14 @@ if sys.platform == "win32":
             access=access,
             share=_FILE_SHARE_READ | _FILE_SHARE_WRITE,
             flags=_FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+            journal_close_failed=journal_close_failed,
         )
         try:
             if handle.value is None:
                 _fail("sensitive_path_unavailable", "sensitive path is unavailable")
             _verify_directory(handle.value, path)
         except BaseException:
-            handle.close()
+            handle.close_for_cleanup()
             raise
         return handle
 
@@ -989,7 +1007,7 @@ if sys.platform == "win32":
         failure: BaseException | None = None
         for handle in reversed(handles):
             try:
-                handle.close()
+                handle.close_for_cleanup()
             except BaseException as exc:
                 if failure is None:
                     failure = exc
@@ -1003,6 +1021,7 @@ if sys.platform == "win32":
         *,
         require_safe_parent_acl: bool,
         require_persistent_acls: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> Iterator[_BoundParent]:
         absolute = _validate_path_form(path)
         parent_path = absolute.parent
@@ -1016,6 +1035,7 @@ if sys.platform == "win32":
                 _open_directory(
                     root,
                     parent=require_safe_parent_acl or root == parent_path,
+                    journal_close_failed=journal_close_failed,
                 )
             )
             for component in chain[1:]:
@@ -1027,6 +1047,7 @@ if sys.platform == "win32":
                         previous.value,
                         component,
                         parent=require_safe_parent_acl or component == parent_path,
+                        journal_close_failed=journal_close_failed,
                     )
                 )
             parent_handle = handles[-1]
@@ -1059,7 +1080,13 @@ if sys.platform == "win32":
                 _verify_bound_parent(binding)
             yield binding
         finally:
-            _close_handles(handles)
+            try:
+                _close_handles(handles)
+            except (OSError, WindowsSensitiveFileError):
+                # Entry can fail before the caller has an exit callback.
+                if journal_close_failed is None:
+                    raise
+                journal_close_failed()
 
     def _current_user_sid() -> bytes:
         token = wintypes.HANDLE()
@@ -1553,6 +1580,97 @@ if sys.platform == "win32":
             handle.close()
             raise
         return handle
+
+    def _verify_journal_binding(
+        parent: _BoundParent, handle: int, path: Path, max_size: int
+    ) -> None:
+        # Journal input did not opt in to the creation/secret DACL policy.
+        # Keep the directory handles pinned and recheck identity without adding ACL rights.
+        for component in parent.chain:
+            _verify_directory(component.handle, component.path)
+            if _identity(component.handle) != component.identity:
+                _fail("sensitive_path_identity_mismatch", "journal parent changed")
+        _verify_regular_file(handle, path)
+        _verify_child_binding(parent.handle, handle, path.name)
+        size = ctypes.c_longlong()
+        if not _GetFileSizeEx(handle, ctypes.byref(size)):
+            _fail_last_error("sensitive_input_unavailable", "journal size is unavailable")
+        if size.value < 0 or size.value > max_size:
+            _fail("sensitive_input_too_large", "journal exceeds the size limit")
+
+    @contextlib.contextmanager
+    def open_windows_journal(
+        path: Path,
+        repository_root: Path,
+        *,
+        append: bool,
+        max_size: int,
+        cleanup_failed: Callable[[str], None],
+    ) -> Iterator[tuple[int, Callable[[], None]]]:
+        """Bind a Journal for the lifetime of one locked transaction, without any path reopen."""
+        # Unwind the parent independently: its close must not replace a primary
+        # verification, write or sync error with a path error.
+        parents = contextlib.ExitStack()
+        try:
+            parent = parents.enter_context(
+                _locked_parent(
+                    path,
+                    repository_root,
+                    require_safe_parent_acl=False,
+                    require_persistent_acls=False,
+                    journal_close_failed=lambda: cleanup_failed("parent_close"),
+                )
+            )
+            file_id = _directory_child_file_id(parent.handle, path.name, missing_ok=False)
+            if file_id is None:
+                _fail("sensitive_input_not_file", "journal is unavailable")
+            # Journal readers and appenders must both be able to reach the descriptor lock.
+            # A verifier opening with SHARE_READ alone would exclude a live appender.
+            access = _GENERIC_READ | _READ_CONTROL | _FILE_READ_ATTRIBUTES
+            if append:
+                access |= _GENERIC_WRITE
+            owned = _open_file_by_id(
+                parent.handle,
+                file_id,
+                path,
+                access=access,
+                share=_FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                flags=_FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS,
+                journal_close_failed=lambda: cleanup_failed("handle_close"),
+            )
+            try:
+                handle = owned.value
+                if handle is None or _identity(handle).file_index != _file_id_key(file_id):
+                    _fail("sensitive_path_identity_mismatch", "journal identity changed")
+                _verify_journal_binding(parent, handle, path, max_size)
+                flags = os.O_BINARY | (os.O_RDWR | os.O_APPEND if append else os.O_RDONLY)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, flags)
+                except OSError:
+                    _fail("sensitive_path_unavailable", "journal handle transfer failed")
+                # Only a successful transfer hands ownership to the CRT.
+                owned.value = None
+                try:
+
+                    def recheck() -> None:
+                        if msvcrt.get_osfhandle(fd) != handle:
+                            _fail("sensitive_path_identity_mismatch", "journal handle changed")
+                        _verify_journal_binding(parent, handle, path, max_size)
+
+                    yield fd, recheck
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        cleanup_failed("fd_close")
+            finally:
+                if owned.value is not None:
+                    owned.close_for_cleanup()
+        finally:
+            try:
+                parents.close()
+            except (OSError, WindowsSensitiveFileError):
+                cleanup_failed("parent_close")
 
     def _inspect_destination(
         parent_handle: int,
