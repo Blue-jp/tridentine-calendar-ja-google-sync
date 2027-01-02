@@ -1050,3 +1050,78 @@ def test_journal_cleanup_preserves_progress(
         assert not loaded.entries and path.read_bytes() == previous
     else:
         assert len(loaded.entries) == 1
+
+
+@pytest.mark.parametrize("boundary", ["parent", "leaf"])
+@pytest.mark.parametrize("secondary", [False, True])
+def test_journal_acquisition_preserves_primary_error(
+    journal_case: _JournalCase,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    boundary: str,
+    secondary: bool,
+) -> None:
+    path, run, _ = journal_case
+    before = path.read_bytes()
+    verify_parent = windows_files._verify_repository_boundary
+    verify_path = windows_files._verify_handle_path
+    close = windows_files._OwnedHandle.close
+    close_parents = windows_files._close_handles
+    released: list[int] = []
+    expected = ["parent_close"]
+    if boundary == "leaf":
+        expected = ["handle_close", "parent_close", "parent_close"]
+
+    def parent(directory: Path, root: Path) -> None:
+        verify_parent(directory, root)
+        if boundary == "parent":
+            raise OSError("private-acquire")
+
+    def verify(handle: int, target: Path) -> None:
+        verify_path(handle, target)
+        if boundary == "leaf" and target == path:
+            raise OSError("private-acquire")
+
+    def fail_close() -> None:
+        raise windows_files.WindowsSensitiveFileError(
+            "sensitive_handle_close_failed", "private-close"
+        )
+
+    def release(owner: windows_files._OwnedHandle) -> None:
+        assert owner.value is not None and owner.value not in released
+        released.append(owner.value)
+        close(owner)
+        assert owner.value is None
+        if secondary and boundary == "leaf" and len(released) <= len(expected):
+            fail_close()
+
+    def parents(handles: list[windows_files._OwnedHandle]) -> None:
+        close_parents(handles)
+        if secondary and boundary == "parent":
+            fail_close()
+
+    write = Mock(wraps=os.write)
+    lock = Mock(wraps=journal._lock_descriptor)
+    with monkeypatch.context() as patch:
+        patch.setattr(windows_files, "_verify_repository_boundary", parent)
+        patch.setattr(windows_files, "_verify_handle_path", verify)
+        patch.setattr(windows_files._OwnedHandle, "close", release)
+        patch.setattr(windows_files, "_close_handles", parents)
+        patch.setattr(journal, "_lock_descriptor", lock)
+        patch.setattr(os, "write", write)
+        with pytest.raises(journal.ProductionExecutionJournalError) as caught:
+            run()
+
+    lock.assert_not_called()
+    write.assert_not_called()
+    assert len(released) == len(path.parents) + int(boundary == "leaf")
+    assert caught.value.code == "production_journal_lock_failed"
+    io = caught.value._io
+    assert io is not None and io.stage == "acquire" and io.persistence == "not_started"
+    assert io.cleanup_failures == (expected if secondary else [])
+    rendered = "".join(traceback.format_exception(caught.value)) + caplog.text
+    assert all(value not in rendered for value in ("private-acquire", "private-close", path.name))
+    assert path.read_bytes() == before
+    reopened = windows_files._open_regular_file(path, write=True, missing_ok=False)
+    assert reopened is not None
+    reopened.close()

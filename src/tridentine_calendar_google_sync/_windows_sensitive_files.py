@@ -318,6 +318,16 @@ if sys.platform == "win32":
 
         def __init__(self, value: int) -> None:
             self.value: int | None = value
+            self.journal_close_failed: Callable[[], None] | None = None
+
+        def close_for_cleanup(self) -> None:
+            # Only Journal acquisitions report a secondary failure to their caller.
+            try:
+                self.close()
+            except (OSError, WindowsSensitiveFileError):
+                if self.journal_close_failed is None:
+                    raise
+                self.journal_close_failed()
 
         def close(self) -> None:
             value = self.value
@@ -798,6 +808,7 @@ if sys.platform == "win32":
         path: Path,
         *,
         parent: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         # Root/trust-anchor open.  Child components are opened by file ID from
         # their already-verified parent handle below.
@@ -813,10 +824,11 @@ if sys.platform == "win32":
         )
         if handle is None or handle.value is None:
             _fail("sensitive_path_unavailable", "sensitive path is unavailable")
+        handle.journal_close_failed = journal_close_failed
         try:
             _verify_directory(handle.value, path)
         except BaseException:
-            handle.close()
+            handle.close_for_cleanup()
             raise
         return handle
 
@@ -923,6 +935,7 @@ if sys.platform == "win32":
         access: int,
         share: int,
         flags: int,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         """Open the enumerated object, not a later replacement of its path name."""
 
@@ -943,6 +956,7 @@ if sys.platform == "win32":
         owned = _OwnedHandle(int(handle))
         if owned.value is None:
             _fail("sensitive_path_unavailable", "sensitive path is unavailable")
+        owned.journal_close_failed = journal_close_failed
         try:
             attributes = _attributes(owned.value)
             if not attributes.FileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
@@ -954,7 +968,7 @@ if sys.platform == "win32":
                     )
             _verify_handle_path(owned.value, expected_path)
         except BaseException:
-            owned.close()
+            owned.close_for_cleanup()
             raise
         return owned
 
@@ -963,6 +977,7 @@ if sys.platform == "win32":
         path: Path,
         *,
         parent: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> _OwnedHandle:
         file_id = _directory_child_file_id(parent_handle, path.name, missing_ok=False)
         if file_id is None:
@@ -977,13 +992,14 @@ if sys.platform == "win32":
             access=access,
             share=_FILE_SHARE_READ | _FILE_SHARE_WRITE,
             flags=_FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+            journal_close_failed=journal_close_failed,
         )
         try:
             if handle.value is None:
                 _fail("sensitive_path_unavailable", "sensitive path is unavailable")
             _verify_directory(handle.value, path)
         except BaseException:
-            handle.close()
+            handle.close_for_cleanup()
             raise
         return handle
 
@@ -991,7 +1007,7 @@ if sys.platform == "win32":
         failure: BaseException | None = None
         for handle in reversed(handles):
             try:
-                handle.close()
+                handle.close_for_cleanup()
             except BaseException as exc:
                 if failure is None:
                     failure = exc
@@ -1005,6 +1021,7 @@ if sys.platform == "win32":
         *,
         require_safe_parent_acl: bool,
         require_persistent_acls: bool,
+        journal_close_failed: Callable[[], None] | None = None,
     ) -> Iterator[_BoundParent]:
         absolute = _validate_path_form(path)
         parent_path = absolute.parent
@@ -1018,6 +1035,7 @@ if sys.platform == "win32":
                 _open_directory(
                     root,
                     parent=require_safe_parent_acl or root == parent_path,
+                    journal_close_failed=journal_close_failed,
                 )
             )
             for component in chain[1:]:
@@ -1029,6 +1047,7 @@ if sys.platform == "win32":
                         previous.value,
                         component,
                         parent=require_safe_parent_acl or component == parent_path,
+                        journal_close_failed=journal_close_failed,
                     )
                 )
             parent_handle = handles[-1]
@@ -1061,7 +1080,13 @@ if sys.platform == "win32":
                 _verify_bound_parent(binding)
             yield binding
         finally:
-            _close_handles(handles)
+            try:
+                _close_handles(handles)
+            except (OSError, WindowsSensitiveFileError):
+                # Entry can fail before the caller has an exit callback.
+                if journal_close_failed is None:
+                    raise
+                journal_close_failed()
 
     def _current_user_sid() -> bytes:
         token = wintypes.HANDLE()
@@ -1593,6 +1618,7 @@ if sys.platform == "win32":
                     repository_root,
                     require_safe_parent_acl=False,
                     require_persistent_acls=False,
+                    journal_close_failed=lambda: cleanup_failed("parent_close"),
                 )
             )
             file_id = _directory_child_file_id(parent.handle, path.name, missing_ok=False)
@@ -1610,6 +1636,7 @@ if sys.platform == "win32":
                 access=access,
                 share=_FILE_SHARE_READ | _FILE_SHARE_WRITE,
                 flags=_FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS,
+                journal_close_failed=lambda: cleanup_failed("handle_close"),
             )
             try:
                 handle = owned.value
@@ -1638,10 +1665,7 @@ if sys.platform == "win32":
                         cleanup_failed("fd_close")
             finally:
                 if owned.value is not None:
-                    try:
-                        owned.close()
-                    except (OSError, WindowsSensitiveFileError):
-                        cleanup_failed("handle_close")
+                    owned.close_for_cleanup()
         finally:
             try:
                 parents.close()
