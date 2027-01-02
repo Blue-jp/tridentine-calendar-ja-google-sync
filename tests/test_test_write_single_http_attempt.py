@@ -3151,8 +3151,307 @@ def test_close_does_not_extend_recovery(tmp_path, monkeypatch, kind):
         # The matching event was produced by the other writer.
         wire.check(result)
         _assert_decode_lookup(tmp_path, wire, result)
+    elif kind == "non-mapping":
+        # The SDK returned this list normally. Check the other writer's state once.
+        _assert_list_lookup(tmp_path, wire, result)
     else:
         _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+def _list_exchange(tmp_path, monkeypatch, operation="bootstrap", outcome="applied", data=b"[1]"):
+    status = 201 if operation == "add" else 200
+    wire, service = _body_exchange(tmp_path, monkeypatch, operation, status, outcome)
+
+    def reply():
+        service.mutate()
+        if status == 201:
+            return _reply(
+                status, headers="Content-Encoding: gzip\r\n", data=gzip.compress(data, mtime=0)
+            )
+        return _reply(status, data=data)
+
+    wire.mutate = reply
+    return wire, service
+
+
+def _assert_list_lookup(tmp_path, wire, result, reason=None):
+    from tridentine_calendar_google_sync.google_test_write_client import _InvalidMutationResponse
+
+    wire.check(result)
+    patch = wire.method == "PATCH"
+    operation = "events.patch" if patch else "events.import"
+    assert type(wire.last_error) is _InvalidMutationResponse
+    _assert_detached(wire.last_error)
+    assert wire.classified == [(None, "invalid_response", False, 1, operation)]
+    assert not wire.sdk_errors and wire.completed == wire.final_get == 1
+    assert wire.order == (["list", "get", "patch", "get"] if patch else ["list", "import", "uid"])
+    assert result.api_call_count == len(wire.order)
+    recovered = reason is None
+    assert (
+        result.success is result.read_back_verified is result.recovered_after_uncertain is recovered
+    )
+    assert result.stopped is not recovered
+    assert result.safe_findings == (() if recovered else (reason,))
+    assert result.state.value == ("succeeded" if recovered else "uncertain")
+    assert result.journal.state.value == ("completed" if recovered else "uncertain")
+    assert [(e.phase.value, e.status.value, e.safe_error_code) for e in result.journal.entries] == [
+        ("preflight", "succeeded", None),
+        ("mutation", "uncertain", "write_outcome_uncertain"),
+        ("uncertain_check", "recovered" if recovered else "uncertain", reason),
+    ]
+    _evidence(tmp_path, result)
+
+
+@pytest.mark.parametrize(
+    ("operation", "failure"),
+    [
+        ("bootstrap", None),
+        ("bootstrap", OSError),
+        ("bootstrap", RuntimeError),
+        ("add", RuntimeError),
+        ("update", RuntimeError),
+    ],
+)
+def test_list_close_recovery(tmp_path, monkeypatch, operation, failure):
+    from googleapiclient.http import HttpRequest
+
+    wire, service = _list_exchange(tmp_path, monkeypatch, operation, data=b"[]")
+    execute = HttpRequest.execute
+    observed = []
+
+    def count(req, *args, **kw):
+        value = execute(req, *args, **kw)
+        if req.method == wire.method:
+            observed.append((type(value), len(value)))
+        return value
+
+    monkeypatch.setattr(HttpRequest, "execute", count)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert observed == [(list, 0)]
+    assert calls == ["MutationHttp"] and service.applied == 1
+    _assert_list_lookup(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize("attribute", [400, 503, "decode"])
+def test_list_close_attributes(tmp_path, monkeypatch, attribute):
+    class CloseError(RuntimeError):
+        status_code = attribute
+
+    def failure(message):
+        if attribute == "decode":
+            return UnicodeDecodeError("utf-8", b"\xff", 0, 1, message)
+        return CloseError(message)
+
+    wire, _ = _list_exchange(tmp_path, monkeypatch)
+    calls = _fail_owned_close(monkeypatch, failure)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    _assert_list_lookup(tmp_path, wire, result)
+
+
+@pytest.mark.parametrize(
+    ("operation", "outcome", "reason"),
+    [
+        ("add", "unchanged", "write_outcome_uncertain"),
+        ("bootstrap", "applied-and-other", "duplicate_identity"),
+        ("bootstrap", "read-failed", "write_outcome_uncertain"),
+        ("update", "mismatch", "write_outcome_uncertain"),
+    ],
+)
+def test_list_close_uncertain(tmp_path, monkeypatch, operation, outcome, reason):
+    wire, service = _list_exchange(tmp_path, monkeypatch, operation, outcome)
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    result = wire.execute()
+    assert calls == ["MutationHttp"] and service.applied == int(outcome != "unchanged")
+    _assert_list_lookup(tmp_path, wire, result, reason)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "equal",
+        "copy",
+        "prior",
+        "response",
+        "body",
+        "status",
+        "processor",
+        "decoder",
+        "class-decoder",
+        "subclass",
+        "repeat",
+        "reenter",
+        "raise",
+        "none",
+        "replace",
+        "delegate",
+    ],
+)
+def test_list_close_requires_current_result(tmp_path, monkeypatch, kind):
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+    from googleapiclient.http import HttpRequest
+    from googleapiclient.model import JsonModel
+
+    class Custom(list):
+        pass
+
+    prior = None
+    if kind == "prior":
+        other = SimpleNamespace(
+            request=lambda *a, **kw: (httplib2.Response({"status": "200"}), b"[1]")
+        )
+        prior = HttpRequest(other, JsonModel().response, "https://example.invalid/").execute(
+            num_retries=0
+        )
+        assert prior == [1]
+
+    wire, _ = _list_exchange(tmp_path, monkeypatch)
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    request = AuthorizedHttp.request
+    create = HttpRequest.__init__
+    execute = HttpRequest.execute
+    seen = []
+
+    def substitute(http, uri, method="GET", **kw):
+        response, content = request(http, uri, method=method, **kw)
+        if method == wire.method:
+            if kind == "response":
+                response = httplib2.Response({"status": "200"})
+            if kind == "body":
+                replacement = memoryview(content).tobytes()
+                assert replacement == content and replacement is not content
+                content = replacement
+            if kind == "status":
+                response.status = 201
+        return response, content
+
+    def prepare(req, *args, **kw):
+        create(req, *args, **kw)
+        if req.method != wire.method:
+            return
+        if kind == "processor":
+            req.postproc = lambda *_: [1]
+            wire.requests[-1] = req, req.postproc
+        if kind == "decoder":
+            monkeypatch.setattr(req.postproc.__self__, "deserialize", lambda _: [1])
+        if kind == "class-decoder":
+            monkeypatch.setattr(JsonModel, "deserialize", lambda *_: [1])
+
+    def finish(req, *args, **kw):
+        if req.method != wire.method:
+            return execute(req, *args, **kw)
+        processor = req.postproc
+        if kind == "delegate":
+            req.postproc = lambda *a: processor(*a)
+        if kind == "reenter":
+            # The SDK logs the response inside the original processor, before it decodes.
+            def nested(model, response, content):
+                if not seen:
+                    seen.append("nested")
+                    processor(response, content)
+
+            monkeypatch.setattr(JsonModel, "_log_response", nested)
+        value = execute(req, *args, **kw)
+        assert type(value) is list and value == [1]
+        seen.append("returned")
+        if kind == "equal":
+            return [1]
+        if kind == "copy":
+            return value.copy()
+        if kind == "prior":
+            assert value is not prior
+            return prior
+        if kind == "subclass":
+            return Custom(value)
+        if kind == "repeat":
+            processor(httplib2.Response({"status": "200"}), b"[1]")
+        if kind == "raise":
+            raise ValueError(_PRIVATE)
+        if kind == "none":
+            return None
+        if kind == "replace":
+            req.postproc = lambda *_: value
+        if kind == "delegate":
+            req.postproc = processor
+        return value
+
+    monkeypatch.setattr(HttpRequest, "__init__", prepare)
+    monkeypatch.setattr(AuthorizedHttp, "request", substitute)
+    monkeypatch.setattr(HttpRequest, "execute", finish)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    assert seen == (["nested", "returned"] if kind == "reenter" else ["returned"])
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize("data", [b"null", b"{", b'"text"', b'""', b"", b"true", b"1", b"1.5"])
+def test_list_close_excludes_other_values(tmp_path, monkeypatch, data):
+    wire, _ = _list_exchange(tmp_path, monkeypatch, data=data)
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    result = wire.execute()
+    assert calls == ["MutationHttp"]
+    _assert_http_stop(tmp_path, wire, result, None, "unknown")
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_list_close_interrupt(tmp_path, monkeypatch, interrupt):
+    wire, _ = _list_exchange(tmp_path, monkeypatch)
+    calls = _fail_owned_close(monkeypatch, interrupt)
+    with pytest.raises(interrupt):
+        wire.execute()
+    assert calls == ["MutationHttp"] and wire.order == ["list", "import"]
+    assert wire.started == wire.completed == wire.counts["http_request"] == 1
+    assert wire.final_get == 0 and all(req.postproc is old for req, old in wire.requests)
+
+
+def test_list_close_release(tmp_path, monkeypatch):
+    import httplib2
+    from googleapiclient.http import HttpRequest
+
+    wire, _ = _list_exchange(tmp_path, monkeypatch)
+    execute = HttpRequest.execute
+    close = httplib2.Http.close
+    references = []
+    snapshots = []
+
+    def capture(req, *args, **kw):
+        value = execute(req, *args, **kw)
+        if req.method == wire.method:
+            # Identity cannot distinguish in-place changes. Still reject the list.
+            value[:] = [wire.desired]
+            references.append(weakref.ref(kw["http"]._mapping_evidence))
+        return value
+
+    def cleanup(http):
+        proof = references[0]()
+        snapshots.append((type(http).__name__, proof.reply, proof.candidate, proof.returned))
+        close(http)
+        raise RuntimeError(_PRIVATE)
+
+    monkeypatch.setattr(HttpRequest, "execute", capture)
+    monkeypatch.setattr(httplib2.Http, "close", cleanup)
+    result = wire.execute()
+    assert snapshots == [("MutationHttp", None, None, False)]
+    _assert_list_lookup(tmp_path, wire, result)
+    gc.collect()
+    assert references[0]() is None
+
+
+def test_list_close_private_cli(tmp_path, monkeypatch, capsys):
+    wire, _ = _list_exchange(tmp_path, monkeypatch, data=json.dumps([_PRIVATE]).encode())
+    calls = _fail_owned_close(monkeypatch, RuntimeError)
+    code, journal, output = _run_bootstrap_cli(tmp_path, monkeypatch, wire, "json")
+    report = json.loads(output)
+    verify_test_write_json_report(report, journal)
+    assert calls == ["MutationHttp"] and code == 0
+    assert wire.order == ["list", "import", "uid"] and wire.final_get == 1
+    assert report["recovered_after_uncertain"] and report["read_back_verified"]
+    assert report["mutation_attempt_count"] == 1 and report["mutation_retry_count"] == 0
+    _assert_detached(wire.last_error)
+    captured = capsys.readouterr()
+    assert _PRIVATE not in captured.out + captured.err + output + repr(journal)
 
 
 def _decode_exchange(
