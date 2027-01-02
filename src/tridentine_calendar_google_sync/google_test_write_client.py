@@ -390,11 +390,12 @@ def _current_body_failure(
 
 
 class _MappingEvidence:
-    """One dedicated transport, from completed wire reply to normal SDK return."""
+    """One dedicated transport, from completed wire reply through SDK processing."""
 
     reply: tuple[Any, bytes, int] | None = None
     candidate: object | None = None
     returned = False
+    decode_error: UnicodeDecodeError | None = None
 
     def matches(self, response: Any, content: bytes) -> bool:
         # Consume the binding before calling the processor. A second call
@@ -714,6 +715,10 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
         # Never infer a pending failure from the caller's exception handler.
         preserve = pending is not None and sys.exception() is pending
         pending = None
+        preserve_decode = (
+            mapping.decode_error is not None and sys.exception() is mapping.decode_error
+        )
+        mapping.decode_error = None
         mapping.reply = mapping.candidate = None
         if owned is not None:
             try:
@@ -726,6 +731,7 @@ def _mutation_http(request: Any, method: str) -> Iterator[Any]:
                     and not incomplete_refusal
                     and not interrupted
                     and not preserve
+                    and not preserve_decode
                     and not mapping.returned
                 ):
                     raise
@@ -768,12 +774,14 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
     """Return the SDK value and whether this request's successful body failed UTF-8 decoding."""
     decoder = _sdk_json_decoder(request)
     observed: UnicodeDecodeError | None = None
+    bound_decode = False
     mapping: _MappingEvidence | None = None
 
     # SDK callbacks also run for HTTP errors. Bind the evidence to the original
     # JSON processor, its actual failing function, and the exception leaving execute.
     def process_response(response: Any, content: bytes) -> object:
-        nonlocal observed
+        nonlocal observed, bound_decode
+        bound_decode = False
         current = mapping is not None and mapping.matches(response, content)
         try:
             value = process(response, content)
@@ -796,6 +804,13 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
                 and origin.tb_next is None
             ):
                 observed = exc
+                # Keep the normal-close rule. Only the current wire reply can
+                # additionally protect this failure during transport cleanup.
+                bound_decode = (
+                    current
+                    and type(process) is MethodType
+                    and "deserialize" not in vars(process.__self__)
+                )
             raise
         if (
             current
@@ -820,6 +835,15 @@ def _execute_mutation(request: Any, method: str) -> tuple[object, bool]:
                 if mapping is not None and request.postproc is process_response:
                     mapping.confirm(value)
                 return value, False
+            except UnicodeDecodeError as exc:
+                if (
+                    bound_decode
+                    and exc is observed
+                    and mapping is not None
+                    and request.postproc is process_response
+                ):
+                    mapping.decode_error = exc
+                raise
             finally:
                 value = None
     except UnicodeDecodeError as exc:
